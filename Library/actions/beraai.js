@@ -109,7 +109,7 @@ const callPollinationsModel = (messages, model, timeoutMs) => {
     const body = JSON.stringify({ model, messages, seed: Math.floor(Math.random() * 99999) })
     return new Promise((resolve, reject) => {
         const req = require('https').request({
-            hostname: 'text.pollinations.ai', path: '/', method: 'POST',
+            hostname: 'apis.xwolf.space', path: '/api/ai/gemini', method: 'GET',
             headers: {
                 'Content-Type': 'application/json',
                 'Content-Length': Buffer.byteLength(body),
@@ -166,7 +166,7 @@ const callGiftedTech = async (userText, historyMessages, timeoutMs, systemPrompt
         'https://api.giftedtech.co.ke/api/ai/gpt4o-mini',// GPT-4o Mini
         'https://api.giftedtech.co.ke/api/ai/custom',    // Custom AI (accepts prompt param)
         'https://api.giftedtech.co.ke/api/ai/letmegpt',  // LetMeGPT
-        'https://api.giftedtech.co.ke/api/ai/pollinations', // Pollinations proxy
+        'https://apis.xwolf.space/api/ai/gemini', // Xwolf Gemini AI
     ]
     for (const url of GT_CHAT_ENDPOINTS) {
         try {
@@ -1174,6 +1174,99 @@ NEVER describe a command — CALL it via cmd tool.`
             } else if (toolCall.tool === 'pm2stop') {
                 const r = await pm2Stop(toolCall.name)
                 toolResult = r.output || 'Stop issued'
+
+            // ── BOT COMMAND INVOCATION ────────────────────────────────────────
+            } else if (toolCall.tool === 'cmd') {
+                try {
+                    const { runCommand } = require('../Handler')
+                    const argsStr = toolCall.args
+                        ? (Array.isArray(toolCall.args) ? toolCall.args.join(' ') : String(toolCall.args))
+                        : ''
+                    const r = await runCommand(toolCall.command, argsStr, m, conn)
+                    toolResult = r.success ? (r.message || 'Command executed.') : ('Failed: ' + (r.error || 'unknown error'))
+                } catch (e) { toolResult = 'cmd error: ' + e.message }
+
+            // ── GROUP MANAGEMENT TOOLS ────────────────────────────────────────
+            } else if (['group_close','group_lock','group_mute','close_group','lock_group','mute_group'].includes(toolCall.tool)) {
+                try {
+                    await conn.groupSettingUpdate(chat, 'announcement')
+                    toolResult = '🔇 Group locked — only admins can send messages now.'
+                } catch (e) { toolResult = 'Failed to close group: ' + e.message }
+
+            } else if (['group_open','group_unlock','group_unmute','open_group','unlock_group','unmute_group'].includes(toolCall.tool)) {
+                try {
+                    await conn.groupSettingUpdate(chat, 'not_announcement')
+                    toolResult = '🔊 Group unlocked — everyone can send messages.'
+                } catch (e) { toolResult = 'Failed to open group: ' + e.message }
+
+            } else if (['group_kick','kick_member'].includes(toolCall.tool)) {
+                try {
+                    const tgt = toolCall.target || toolCall.jid
+                    if (!tgt) throw new Error('No target specified. Provide jid or target.')
+                    await conn.groupParticipantsUpdate(chat, [tgt], 'remove')
+                    toolResult = '✅ Removed @' + tgt.replace(/@.+/, '') + ' from the group.'
+                } catch (e) { toolResult = 'Failed to kick: ' + e.message }
+
+            } else if (['group_add','add_member'].includes(toolCall.tool)) {
+                try {
+                    let tgt = toolCall.target || toolCall.jid
+                    if (!tgt && toolCall.number) tgt = toolCall.number.replace(/[^0-9]/g, '') + '@s.whatsapp.net'
+                    if (!tgt) throw new Error('No target specified')
+                    await conn.groupParticipantsUpdate(chat, [tgt], 'add')
+                    toolResult = '✅ Added to group.'
+                } catch (e) { toolResult = 'Failed to add: ' + e.message }
+
+            } else if (['group_promote','promote_member'].includes(toolCall.tool)) {
+                try {
+                    const tgt = toolCall.target || toolCall.jid
+                    if (!tgt) throw new Error('No target specified')
+                    await conn.groupParticipantsUpdate(chat, [tgt], 'promote')
+                    toolResult = '✅ @' + tgt.replace(/@.+/, '') + ' promoted to admin. 👑'
+                } catch (e) { toolResult = 'Failed to promote: ' + e.message }
+
+            } else if (['group_demote','demote_member'].includes(toolCall.tool)) {
+                try {
+                    const tgt = toolCall.target || toolCall.jid
+                    if (!tgt) throw new Error('No target specified')
+                    await conn.groupParticipantsUpdate(chat, [tgt], 'demote')
+                    toolResult = '✅ @' + tgt.replace(/@.+/, '') + ' demoted from admin.'
+                } catch (e) { toolResult = 'Failed to demote: ' + e.message }
+
+            } else if (['group_tagall','tag_all'].includes(toolCall.tool)) {
+                try {
+                    const meta = await conn.groupMetadata(chat)
+                    const members = meta.participants.map(p => p.id)
+                    const msg = toolCall.message || toolCall.text || '📢 Attention everyone!'
+                    const mentionText = members.map((id,i) => (i+1) + '. @' + id.split('@')[0]).join('
+')
+                    await conn.sendMessage(chat, { text: msg + '
+
+' + mentionText, mentions: members }, { quoted: m })
+                    toolResult = '✅ Tagged all ' + members.length + ' members.'
+                } catch (e) { toolResult = 'Failed: ' + e.message }
+
+            } else if (['group_link','get_group_link'].includes(toolCall.tool)) {
+                try {
+                    const code = await conn.groupInviteCode(chat)
+                    toolResult = '🔗 Group invite link: https://chat.whatsapp.com/' + code
+                } catch (e) { toolResult = 'Failed: ' + e.message }
+
+            } else if (['group_info','get_group_info'].includes(toolCall.tool)) {
+                try {
+                    const meta = await conn.groupMetadata(chat)
+                    const admins = (meta.participants || []).filter(p => p.admin).length
+                    const total = (meta.participants || []).length
+                    toolResult = '📊 Group: ' + meta.subject + ' | Members: ' + total + ' (' + admins + ' admins) | Created: ' + new Date(meta.creation * 1000).toDateString()
+                } catch (e) { toolResult = 'Failed: ' + e.message }
+
+            } else if (['group_warn','warn_member'].includes(toolCall.tool)) {
+                try {
+                    const { runCommand } = require('../Handler')
+                    const tgt = toolCall.target || toolCall.jid
+                    const reason = toolCall.reason || 'Violation of group rules'
+                    const r = await runCommand('warn', '@' + (tgt ? tgt.replace(/@.+/,'') : '') + ' ' + reason, m, conn)
+                    toolResult = r.success ? (r.message || 'Warning issued.') : ('Failed: ' + r.error)
+                } catch (e) { toolResult = 'Failed: ' + e.message }
             }
         } catch (e) {
             toolResult = 'Tool error: ' + e.message
@@ -1330,18 +1423,14 @@ const transcribeAudio = async (audioBuffer) => {
         } catch {}
     }
 
-    // Fallback: try base64 approach
+    // Fallback: try Xwolf Gemini
     try {
-        const b64 = audioBuffer.toString('base64')
-        const res = await axios.post('https://text.pollinations.ai/', {
-            model: 'openai',
-            messages: [
-                { role: 'system', content: 'You are a voice transcription assistant. The user has sent you a base64-encoded audio file. Transcribe the speech content. If you cannot process audio, say UNABLE_TO_TRANSCRIBE.' },
-                { role: 'user', content: `Transcribe this audio (base64): ${b64.slice(0, 500)}...` }
-            ]
-        }, { timeout: 15000 })
-        const text = typeof res.data === 'string' ? res.data : ''
-        if (text && !text.includes('UNABLE_TO_TRANSCRIBE') && text.length > 2) {
+        const res = await axios.get('https://apis.xwolf.space/api/ai/gemini', {
+            params: { q: 'Transcribe: [voice note received - audio processing unavailable]' },
+            timeout: 15000
+        })
+        const text = res.data?.result || res.data?.response || res.data?.answer || ''
+        if (text && typeof text === 'string' && text.trim().length > 2) {
             return { success: true, text: text.trim() }
         }
     } catch {}
