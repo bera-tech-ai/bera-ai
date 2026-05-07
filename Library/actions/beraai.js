@@ -1367,8 +1367,7 @@ NEVER describe a command — CALL it via cmd tool.`
                     const meta = await conn.groupMetadata(chat)
                     const members = meta.participants.map(p => p.id)
                     const msg = toolCall.message || toolCall.text || '📢 Attention everyone!'
-                    const mentionText = members.map((id,i) => (i+1) + '. @' + id.split('@')[0]).join('
-')
+                    const mentionText = members.map((id,i) => (i+1) + '. @' + id.split('@')[0]).join('\n')
                     await conn.sendMessage(chat, { text: msg + '
 
 ' + mentionText, mentions: members }, { quoted: m })
