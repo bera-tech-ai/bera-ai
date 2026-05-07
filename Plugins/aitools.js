@@ -90,13 +90,15 @@ const askAI = async (prompt) => {
         } catch {}
     }
 
-    // Fallback: try pollinations AI GET (free, anonymous, no model param needed)
+    // Fallback: try Xwolf Gemini AI
     try {
-        const encoded = encodeURIComponent(prompt)
-        const res = await axios.get('https://text.pollinations.ai/' + encoded, { timeout: 10000 })
-        const txt = typeof res.data === 'string' ? res.data.trim() : ''
-        const isErr = txt.startsWith('{') && (txt.includes('"error"') || txt.includes('"status"'))
-        if (txt && txt.length > 10 && !isErr) return txt.slice(0, 1000)
+        const res = await axios.get('https://apis.xwolf.space/api/ai/gemini', {
+            params: { q: prompt.slice(0, 500) },
+            timeout: 15000
+        })
+        const txt = res.data?.result || res.data?.response || res.data?.answer ||
+                    (typeof res.data === 'string' ? res.data : null)
+        if (txt && typeof txt === 'string' && txt.trim().length > 5) return txt.trim().slice(0, 1000)
     } catch {}
 
     return null
