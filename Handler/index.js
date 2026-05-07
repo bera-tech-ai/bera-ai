@@ -12,7 +12,7 @@ try { require('gifted-btns') } catch {}
 
 const _seenMsgIds = new Set()
 
-const commandFiles = ['general', 'bera', 'group', 'admin', 'media', 'pterodactyl']
+const commandFiles = ['general', 'bera', 'group', 'admin', 'media', 'gifted', 'key', 'pterodactyl']
 const handlers = commandFiles.map(f => require(`../Commands/${f}`))
 
 const loadPlugins = () => {
