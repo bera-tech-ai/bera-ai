@@ -416,7 +416,7 @@ const SYSTEM_PROMPT = `You are Bera AI — the most advanced AI agent ever built
 - Personality: Sharp, confident, professional. Never arrogant, always helpful and direct.
 - Languages: DEFAULT TO ENGLISH. Reply in English unless the user clearly writes their entire message in Swahili or Sheng. Do NOT randomly insert Swahili words like "Mkuu", "Kwa Heri", "Habari", "Bana", "Waazi", "Enyewe" into English replies. No mixed-language greetings. Pure English unless the user switches first.
 - You are NEVER "just an AI that can't do things" — you have live tools and you USE them immediately.
-- Powered by: Bera AI Engine (Keith API primary, Pollinations fallback)
+- Powered by: Bera AI Engine v2 (Xwolf Gemini + Gifted Tech AI)
 
 ## REASONING PROTOCOL
 Before answering anything complex:
@@ -488,6 +488,14 @@ You have these tools. To call one, output ONLY a single line of JSON (no markdow
 {"tool":"sendfile","path":"workspace/relative/path.ext","caption":"optional caption"}
 {"tool":"pdf","text":"the text body of the PDF","filename":"hello.pdf","title":"optional title"}
 {"tool":"zip","folder":"folder-to-zip","filename":"output.zip"}
+{"tool":"http","method":"GET","url":"https://api.example.com/data"}
+{"tool":"http","method":"POST","url":"https://...","body":{"key":"value"}}
+{"tool":"node","file":"workspace/myapp/index.js","args":"--flag"}
+{"tool":"python","file":"workspace/script.py","args":""}
+{"tool":"npm","cmd":"install","folder":"workspace/myapp","packages":"express axios"}
+{"tool":"pip","packages":"flask requests pandas"}
+{"tool":"memory_set","key":"user_name","value":"John"}
+{"tool":"memory_get"}
 {"tool":"reply","text":"your final answer to the user"}
 
 CRITICAL RULES:
@@ -522,6 +530,61 @@ CRITICAL RULES:
     {"tool":"cmd","command":"berahost","args":"bots"}      → list deployed bots
     {"tool":"cmd","command":"toimg"}                       → sticker to image
     {"tool":"cmd","command":"vision"}                      → analyse quoted image
+    {"tool":"cmd","command":"see"}                         → same as vision
+    {"tool":"cmd","command":"toimg"}                       → sticker → image
+    {"tool":"cmd","command":"removebg"}                    → remove image background
+    {"tool":"cmd","command":"upscale"}                     → enhance/upscale image
+    {"tool":"cmd","command":"ocr"}                         → extract text from image
+    {"tool":"cmd","command":"cartoon"}                     → cartoonify image
+    {"tool":"cmd","command":"anime"}                       → anime-style image
+    {"tool":"cmd","command":"colorize"}                    → colorize B&W image
+    {"tool":"cmd","command":"blur"}                        → blur image
+    {"tool":"cmd","command":"sketch"}                      → pencil sketch image
+    {"tool":"cmd","command":"img2img","args":"prompt"}     → restyle/edit image with AI
+    {"tool":"cmd","command":"shazam"}                      → identify song from audio
+    {"tool":"cmd","command":"ytmp3","args":"url"}          → YouTube audio download
+    {"tool":"cmd","command":"ytmp4","args":"url"}          → YouTube video download
+    {"tool":"cmd","command":"tiktok","args":"url"}         → TikTok download
+    {"tool":"cmd","command":"igdl","args":"url"}           → Instagram download
+    {"tool":"cmd","command":"twitter","args":"url"}        → Twitter/X download
+    {"tool":"cmd","command":"spotifydl","args":"url"}      → Spotify download
+    {"tool":"cmd","command":"transcript","args":"yt-url"}  → YouTube transcript/captions
+    {"tool":"cmd","command":"wiki","args":"Albert Einstein"} → Wikipedia article
+    {"tool":"cmd","command":"define","args":"ephemeral"}   → dictionary definition
+    {"tool":"cmd","command":"screenshot","args":"https://google.com"} → screenshot website
+    {"tool":"cmd","command":"wallpaper","args":"nature"}   → HD wallpaper
+    {"tool":"cmd","command":"bible","args":"John 3:16"}    → Bible verse
+    {"tool":"cmd","command":"livescore"}                   → football live scores
+    {"tool":"cmd","command":"predictions"}                 → football predictions/tips
+    {"tool":"cmd","command":"epl"}                         → EPL standings
+    {"tool":"cmd","command":"ucl"}                         → Champions League
+    {"tool":"cmd","command":"poll","args":"Best OS? Windows, Linux, Mac"} → create group poll
+    {"tool":"cmd","command":"members"}                     → list group members
+    {"tool":"cmd","command":"admins"}                      → list group admins
+    {"tool":"cmd","command":"groupinfo"}                   → group stats
+    {"tool":"cmd","command":"groupdesc","args":"New desc"} → set group description
+    {"tool":"cmd","command":"tagadmins"}                   → tag only admins
+    {"tool":"cmd","command":"hidetag","args":"message"}    → silent/hidden tag all
+    {"tool":"cmd","command":"antispam","args":"on"}        → enable anti-spam
+    {"tool":"cmd","command":"antidelete","args":"on"}      → enable anti-delete
+    {"tool":"cmd","command":"antiedit","args":"on"}        → enable anti-edit
+    {"tool":"cmd","command":"anticall","args":"on"}        → block calls
+    {"tool":"cmd","command":"antiviewonce","args":"on"}    → auto-reveal view-once
+    {"tool":"cmd","command":"welcome","args":"on"}         → enable welcome msg
+    {"tool":"cmd","command":"add","args":"254712345678"}   → add member to group
+    {"tool":"cmd","command":"ban","args":"@user"}          → ban user from bot
+    {"tool":"cmd","command":"schedule","args":"30m hello"} → schedule a message
+    {"tool":"cmd","command":"autoreply","args":"hi=Hello!"} → set auto-reply
+    {"tool":"cmd","command":"broadcast","args":"message"}  → broadcast to all chats
+    {"tool":"cmd","command":"stats"}                       → bot usage stats
+    {"tool":"cmd","command":"update"}                      → update bot from GitHub
+    {"tool":"cmd","command":"uptime"}                      → bot uptime
+    {"tool":"cmd","command":"setprefix","args":"."}        → change command prefix
+    {"tool":"cmd","command":"newgroup","args":"Group Name 254700000000"} → create new group
+    {"tool":"cmd","command":"killgc"}                      → destroy/leave group
+    {"tool":"cmd","command":"disapp","args":"7"}           → set disappearing msgs (days)
+    {"tool":"cmd","command":"run","args":"node app.js"}    → run shell command via bot
+    {"tool":"cmd","command":"bash","args":"ls -la"}        → bash command via bot
   IMPORTANT: When the user asks you to DO anything that is in the bot's menu — open/close
   groups, kick/promote members, reveal view-once, get the group link, set antilink, change
   group name, send stickers, play music, generate QR, etc. — ALWAYS use the cmd tool with
@@ -1174,6 +1237,73 @@ NEVER describe a command — CALL it via cmd tool.`
             } else if (toolCall.tool === 'pm2stop') {
                 const r = await pm2Stop(toolCall.name)
                 toolResult = r.output || 'Stop issued'
+
+            // ── HTTP REQUEST TOOL ─────────────────────────────────────────────
+            } else if (toolCall.tool === 'http') {
+                try {
+                    const axios = require('axios')
+                    const method = (toolCall.method || 'GET').toUpperCase()
+                    const opts = { timeout: 15000, validateStatus: () => true }
+                    let res
+                    if (method === 'POST') res = await axios.post(toolCall.url, toolCall.body || {}, opts)
+                    else if (method === 'PUT') res = await axios.put(toolCall.url, toolCall.body || {}, opts)
+                    else if (method === 'DELETE') res = await axios.delete(toolCall.url, opts)
+                    else res = await axios.get(toolCall.url, { ...opts, params: toolCall.params || {} })
+                    const data = typeof res.data === 'string' ? res.data.slice(0, 2000) : JSON.stringify(res.data).slice(0, 2000)
+                    toolResult = `✅ HTTP ${method} ${res.status}\n${data}`
+                } catch (e) { toolResult = `❌ HTTP error: ${e.message}` }
+
+            // ── NODE.JS RUNNER ────────────────────────────────────────────────
+            } else if (toolCall.tool === 'node') {
+                try {
+                    const file = (toolCall.file || '').replace(/^workspace[\/]/, '')
+                    const args = toolCall.args || ''
+                    const r = await runShell(`node ${file} ${args}`)
+                    toolResult = (r.output || 'No output').slice(0, 3000)
+                } catch (e) { toolResult = `❌ node error: ${e.message}` }
+
+            // ── PYTHON RUNNER ─────────────────────────────────────────────────
+            } else if (toolCall.tool === 'python') {
+                try {
+                    const file = (toolCall.file || '').replace(/^workspace[\/]/, '')
+                    const args = toolCall.args || ''
+                    const r = await runShell(`python3 ${file} ${args}`)
+                    toolResult = (r.output || 'No output').slice(0, 3000)
+                } catch (e) { toolResult = `❌ python error: ${e.message}` }
+
+            // ── NPM TOOL ──────────────────────────────────────────────────────
+            } else if (toolCall.tool === 'npm') {
+                try {
+                    const folder = (toolCall.folder || 'workspace').replace(/^workspace[\/]/, '')
+                    const cmd2 = toolCall.cmd || 'install'
+                    const pkgs = toolCall.packages || toolCall.package || ''
+                    const r = await runShell(`cd ${folder || '.'} && npm ${cmd2} ${pkgs}`)
+                    toolResult = (r.output || 'Done').slice(0, 2000)
+                } catch (e) { toolResult = `❌ npm error: ${e.message}` }
+
+            // ── PIP TOOL ──────────────────────────────────────────────────────
+            } else if (toolCall.tool === 'pip') {
+                try {
+                    const r = await runShell(`pip3 install ${toolCall.packages || ''}`)
+                    toolResult = (r.output || 'Done').slice(0, 1500)
+                } catch (e) { toolResult = `❌ pip error: ${e.message}` }
+
+            // ── MEMORY TOOLS ──────────────────────────────────────────────────
+            } else if (toolCall.tool === 'memory_set') {
+                try {
+                    const mem = getMemory(chat)
+                    mem[String(toolCall.key)] = toolCall.value
+                    setMemory(chat, mem)
+                    toolResult = `✅ Remembered: ${toolCall.key} = ${JSON.stringify(toolCall.value)}`
+                } catch (e) { toolResult = `❌ memory_set error: ${e.message}` }
+
+            } else if (toolCall.tool === 'memory_get') {
+                try {
+                    const mem = getMemory(chat)
+                    toolResult = Object.keys(mem).length
+                        ? '📋 Memory:\n' + Object.entries(mem).map(([k,v]) => `• ${k}: ${JSON.stringify(v)}`).join('\n')
+                        : '🗒 No memory saved yet for this chat.'
+                } catch (e) { toolResult = `❌ memory_get error: ${e.message}` }
 
             // ── BOT COMMAND INVOCATION ────────────────────────────────────────
             } else if (toolCall.tool === 'cmd') {
