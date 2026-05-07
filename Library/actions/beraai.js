@@ -1010,7 +1010,7 @@ NEVER describe a command — CALL it via cmd tool.`
                 const r = await shClone(toolCall.url, toolCall.folder || null)
                 toolResult = r.success ? `✅ Cloned to workspace/${r.name}\n${r.output}`.slice(0, 800) : `❌ Clone failed: ${r.output}`
             } else if (toolCall.tool === 'gitpush') {
-                const ghTok = process.env.GH_TOKEN || process.env.GITHUB_PERSONAL_ACCESS_TOKEN
+                const ghTok = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GITHUB_PERSONAL_ACCESS_TOKEN
                 if (toolCall.repo && ghTok) {
                     await shSetupRemote(toolCall.folder, 'bera-tech-ai', toolCall.repo, ghTok)
                 }
