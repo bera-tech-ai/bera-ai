@@ -272,48 +272,21 @@ generateStyleReply = async (incomingText, styleData) => {
             console.log('[CHATBERA] gpt41Nano failed:', e.message)
         }
 
-        // 4. Pollinations AI — free, actually respects system prompts
+        // 4. Xwolf Gemini AI — fast, reliable fallback
         try {
-            const body = JSON.stringify({
-                model: 'openai',
-                messages: [
-                    { role: 'system', content: sysPrompt },
-                    { role: 'user',   content: incomingText }
-                ],
-                seed: Math.floor(Math.random() * 9999)
+            const prompt = sysPrompt + '\n\nUser said: ' + incomingText + '\n\nReply as ' + (profile.myName || 'Bera') + ':'
+            const res = await axios.get('https://apis.xwolf.space/api/ai/gemini', {
+                params: { q: prompt.slice(0, 2000) },
+                timeout: 25000
             })
-            const reply = await new Promise((resolve, reject) => {
-                const req = require('https').request({
-                    hostname: 'text.pollinations.ai', path: '/', method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Content-Length': Buffer.byteLength(body),
-                        'User-Agent': 'Mozilla/5.0',
-                        'Referer': 'https://bera-ai.berahostapp.com',
-                        'Origin': 'https://bera-ai.berahostapp.com'
-                    }
-                }, res => {
-                    let d = ''; res.on('data', c => d += c)
-                    res.on('end', () => {
-                        if (res.statusCode === 429) resolve('__RATELIMIT__')
-                        else resolve(d.trim())
-                    })
-                })
-                req.on('error', reject)
-                req.setTimeout(25000, () => { req.destroy(); reject(new Error('timeout')) })
-                req.write(body); req.end()
-            })
-            if (reply === '__RATELIMIT__') {
-                // Wait 2s and retry once with same headers
-                await new Promise(r => setTimeout(r, 2000))
-                console.log('[CHATBERA] 429 rate limit — retrying...')
-            }
-            if (reply && reply.length > 1 && reply !== '__RATELIMIT__' && !reply.startsWith('{') && !reply.startsWith('<')) {
-                console.log('[CHATBERA] ✅ AI replied as', profile.myName || 'Bera')
-                return { success: true, reply }
+            const reply = res.data?.result || res.data?.response || res.data?.answer ||
+                          (typeof res.data === 'string' ? res.data : null)
+            if (reply && typeof reply === 'string' && reply.length > 1) {
+                console.log('[CHATBERA] ✅ Xwolf Gemini replied as', profile.myName || 'Bera')
+                return { success: true, reply: String(reply).trim().slice(0, 300) }
             }
         } catch (e) {
-            console.log('[CHATBERA] Pollinations failed:', e.message)
+            console.log('[CHATBERA] Xwolf failed:', e.message)
         }
 
         // 4. Last resort — pick random real message from training data
@@ -424,20 +397,17 @@ function buildStylePrompt(profile, userMsg) {
     )
 }
 
-// Generate a style-matched reply using Pollinations AI
+// Generate a style-matched reply using Xwolf Gemini AI
 async function generateStyleReply(userMsg, profile) {
     try {
-        const prompt = buildStylePrompt(profile, userMsg)
-        const r = await axios.post('https://text.pollinations.ai/', {
-            model:    'openai',
-            messages: [
-                { role: 'system', content: 'You mimic WhatsApp texting styles exactly. Short, natural, no asterisks or markdown.' },
-                { role: 'user',   content: prompt }
-            ],
-            seed: Math.floor(Math.random() * 9999)
-        }, { timeout: 20000 })
-        const reply = r.data?.choices?.[0]?.message?.content ||
-                      r.data?.output || r.data?.response || r.data
+        const prompt = 'You mimic WhatsApp texting styles exactly. Short, natural, no asterisks or markdown.\n\n' + buildStylePrompt(profile, userMsg)
+        const r = await axios.get('https://apis.xwolf.space/api/ai/gemini', {
+            params: { q: prompt.slice(0, 2000) },
+            timeout: 20000
+        })
+        const reply = r.data?.result || r.data?.response || r.data?.answer ||
+                      (typeof r.data === 'string' ? r.data : null)
+        if (!reply) return { success: false, error: 'No response' }
         return { success: true, reply: String(reply).trim() }
     } catch (e) {
         return { success: false, error: e.message }

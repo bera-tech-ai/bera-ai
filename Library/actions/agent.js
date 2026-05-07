@@ -3,27 +3,27 @@ const { exec } = require('child_process')
 const fs   = require('fs')
 const path = require('path')
 
-// ── Pollinations AI ───────────────────────────────────────────────────────────
-const POLLINATIONS_URL = 'https://text.pollinations.ai/'
+// ── Xwolf Gemini AI ───────────────────────────────────────────────────────────
+const XWOLF_URL = 'https://apis.xwolf.space/api/ai/gemini'
 
-const callPollinations = async (systemPrompt, userMsg, model = 'openai') => {
+const callXwolf = async (systemPrompt, userMsg) => {
     try {
-        const res = await axios.post(POLLINATIONS_URL, {
-            model,
-            messages: [
-                { role: 'system', content: systemPrompt },
-                { role: 'user',   content: userMsg }
-            ],
-            seed: Math.floor(Math.random() * 9999)
-        }, {
-            headers: { 'Content-Type': 'application/json', 'Referer': 'https://bera-ai.app', 'Origin': 'https://bera-ai.app' },
-            timeout: 45000, responseType: 'text'
+        const q = systemPrompt ? `${systemPrompt}\n\n${userMsg}` : userMsg
+        const res = await axios.get(XWOLF_URL, {
+            params: { q: q.slice(0, 6000) },
+            timeout: 45000
         })
-        return { success: true, text: typeof res.data === 'string' ? res.data.trim() : JSON.stringify(res.data) }
+        const text = res.data?.result || res.data?.response || res.data?.answer ||
+                     (typeof res.data === 'string' ? res.data : null)
+        if (!text) return { success: false, error: 'No response from Xwolf' }
+        return { success: true, text: String(text).trim() }
     } catch (e) {
         return { success: false, error: e.message }
     }
 }
+
+// Keep backward-compatible alias
+const callPollinations = callXwolf
 
 // ── Shell runner ──────────────────────────────────────────────────────────────
 const runShell = (cmd, timeout = 30000) => new Promise(resolve => {
@@ -645,7 +645,7 @@ const ipLookup = async (ip) => {
 }
 
 module.exports = {
-    planTask, executeStep, summarizeResults, callPollinations, runShell,
+    planTask, executeStep, summarizeResults, callXwolf, callPollinations, runShell,
     npmStats, resolveGroupMember, createProject, pm2Manage, githubTokenRegen,
     systemInfo, portCheck, dockerManage, cronManage, processKill,
     codeReview, codeExplain, bugFinder, httpRequest, gitStatus,
