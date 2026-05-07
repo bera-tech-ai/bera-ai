@@ -1363,16 +1363,15 @@ NEVER describe a command — CALL it via cmd tool.`
                 } catch (e) { toolResult = 'Failed to demote: ' + e.message }
 
             } else if (['group_tagall','tag_all'].includes(toolCall.tool)) {
-                try {
-                    const meta = await conn.groupMetadata(chat)
-                    const members = meta.participants.map(p => p.id)
-                    const msg = toolCall.message || toolCall.text || '📢 Attention everyone!'
-                    const mentionText = members.map((id,i) => (i+1) + '. @' + id.split('@')[0]).join('\n')
-                    await conn.sendMessage(chat, { text: msg + '
+    try {
+        const meta = await conn.groupMetadata(chat)
+        const members = meta.participants.map(p => p.id)
+        const msg = toolCall.message || toolCall.text || '📢 Attention everyone!'
+        const mentionText = members.map((id,i) => (i+1) + '. @' + id.split('@')[0]).join('\n')
+        await conn.sendMessage(chat, { text: msg + '\n\n' + mentionText, mentions: members }, { quoted: m })
+        toolResult = '✅ Tagged all ' + members.length + ' members.'
+    } catch (e) { toolResult = 'Failed: ' + e.message }
 
-' + mentionText, mentions: members }, { quoted: m })
-                    toolResult = '✅ Tagged all ' + members.length + ' members.'
-                } catch (e) { toolResult = 'Failed: ' + e.message }
 
             } else if (['group_link','get_group_link'].includes(toolCall.tool)) {
                 try {
