@@ -2262,6 +2262,157 @@ const handleMessage = async (conn, rawMsg) => {
                     } catch(e) { await reply('❌ ' + e.message) }
                     return
                 }
+                // ══ FAST-PATH: MEDIA TOOLS ════════════════════════════════
+                if (['removebg','remove_bg','nobg','rmbg'].includes(intent)) {
+                    if (!m.quoted && !hasImage(m)) { await reply('🖼️ Quote or send an image and say *Bera remove background*'); return }
+                    await react('✂️')
+                    const { runCommand } = require('../Handler')
+                    await runCommand('removebg', '', m, conn)
+                    await react('✅')
+                    return
+                }
+
+                if (['ocr','read_text','extract_text','img2txt'].includes(intent)) {
+                    if (!m.quoted && !hasImage(m)) { await reply('📷 Quote or send an image and say *Bera read text*'); return }
+                    await react('📖')
+                    const { runCommand } = require('../Handler')
+                    await runCommand('ocr', '', m, conn)
+                    await react('✅')
+                    return
+                }
+
+                if (['upscale_image','enhance_image','hd_image'].includes(intent)) {
+                    if (!m.quoted && !hasImage(m)) { await reply('🖼️ Quote an image and say *Bera enhance image*'); return }
+                    await react('🔮')
+                    const { runCommand } = require('../Handler')
+                    await runCommand('upscale', '', m, conn)
+                    await react('✅')
+                    return
+                }
+
+                if (['cartoon','cartoonify','to_cartoon'].includes(intent)) {
+                    if (!m.quoted && !hasImage(m)) { await reply('🎨 Quote an image and say *Bera cartoonify*'); return }
+                    await react('🎨')
+                    const { runCommand } = require('../Handler')
+                    await runCommand('cartoon', '', m, conn)
+                    await react('✅')
+                    return
+                }
+
+                if (['anime','toanime','animify','anime_filter'].includes(intent)) {
+                    if (!m.quoted && !hasImage(m)) { await reply('🌸 Quote an image and say *Bera anime-ify*'); return }
+                    await react('🌸')
+                    const { runCommand } = require('../Handler')
+                    await runCommand('anime', '', m, conn)
+                    await react('✅')
+                    return
+                }
+
+                if (['colorize','colorise','add_color'].includes(intent)) {
+                    if (!m.quoted && !hasImage(m)) { await reply('🌈 Quote a B&W image and say *Bera colorize*'); return }
+                    await react('🌈')
+                    const { runCommand } = require('../Handler')
+                    await runCommand('colorize', '', m, conn)
+                    await react('✅')
+                    return
+                }
+
+                if (['sketch','pencil_sketch','pencilsketch'].includes(intent)) {
+                    if (!m.quoted && !hasImage(m)) { await reply('✏️ Quote an image and say *Bera sketch*'); return }
+                    await react('✏️')
+                    const { runCommand } = require('../Handler')
+                    await runCommand('sketch', '', m, conn)
+                    await react('✅')
+                    return
+                }
+
+                if (['screenshot_web','webss','web_screenshot'].includes(intent)) {
+                    const urlM = text.match(/https?:\/\/[^\s]+/) || text.match(/(?:screenshot|capture|ss)\s+(?:of\s+)?([\w.-]+\.\w+)/i)
+                    const url = urlM ? urlM[0] : null
+                    if (!url) { await reply('🌐 Include the URL: *Bera screenshot https://google.com*'); return }
+                    await react('📸')
+                    const { runCommand } = require('../Handler')
+                    await runCommand('ssweb', url, m, conn)
+                    await react('✅')
+                    return
+                }
+
+                // ══ FAST-PATH: WIKIPEDIA & DICTIONARY ═════════════════════════
+                if (['wiki','wikipedia','wiki_search'].includes(intent)) {
+                    const topic = text.replace(/\b(wiki|wikipedia|who is|what is|tell me about|search|look up|bera)\b/gi, '').trim() || text
+                    await react('🌐')
+                    const { runCommand } = require('../Handler')
+                    await runCommand('wiki', topic, m, conn)
+                    await react('✅')
+                    return
+                }
+
+                if (['define','definition','dictionary','dict'].includes(intent)) {
+                    const word = text.replace(/\b(define|definition|meaning|what does|dictionary|dict|bera)\b/gi, '').trim() || text
+                    await react('📚')
+                    const { runCommand } = require('../Handler')
+                    await runCommand('define', word, m, conn)
+                    await react('✅')
+                    return
+                }
+
+                // ══ FAST-PATH: GROUP TOOLS ════════════════════════════════════
+                if (['create_poll','group_poll','make_poll','poll'].includes(intent) && m.isGroup) {
+                    const pollM = text.match(/poll[:\s]+(.+?)\?\s*(.+)/i) || text.match(/(?:create|make)\s+(?:a\s+)?poll[:\s]+(.+)/i)
+                    if (!pollM) { await reply('📊 Example: *Bera create a poll: Best OS? Windows, Linux, Mac*'); return }
+                    await react('📊')
+                    const { runCommand } = require('../Handler')
+                    await runCommand('poll', pollM[1] + (pollM[2] ? ' ' + pollM[2] : ''), m, conn)
+                    await react('✅')
+                    return
+                }
+
+                if (['antispam','antispam_on','antispam_off','toggle_antispam'].includes(intent) && m.isGroup) {
+                    if (!isAdmin && !isOwner) { await reply('❌ Admins only.'); return }
+                    const on = /on|enable|activate/.test(text)
+                    const off = /off|disable|deactivate/.test(text)
+                    const { runCommand } = require('../Handler')
+                    await runCommand('antispam', on ? 'on' : off ? 'off' : '', m, conn)
+                    return
+                }
+
+                if (['shazam','identify_song','song_identify','whats_this_song'].includes(intent)) {
+                    if (!m.quoted) { await reply('🎵 Quote an audio/video and say *Bera identify this song*'); return }
+                    await react('🎵')
+                    const { runCommand } = require('../Handler')
+                    await runCommand('shazam', '', m, conn)
+                    await react('✅')
+                    return
+                }
+
+                if (['wallpaper','get_wallpaper','hd_wallpaper'].includes(intent)) {
+                    const query = text.replace(/\b(bera|wallpaper|hd|send|get|show|find)\b/gi, '').trim() || 'nature'
+                    await react('🖼️')
+                    const { runCommand } = require('../Handler')
+                    await runCommand('wallpaper', query, m, conn)
+                    await react('✅')
+                    return
+                }
+
+                if (['bible_verse','bible','get_verse'].includes(intent)) {
+                    const ref = text.replace(/\b(bera|bible|verse|scripture|read|get|send)\b/gi, '').trim() || 'John 3:16'
+                    await react('📖')
+                    const { runCommand } = require('../Handler')
+                    await runCommand('bible', ref, m, conn)
+                    await react('✅')
+                    return
+                }
+
+                if (['transcript','yt_transcript','youtube_transcript','captions'].includes(intent)) {
+                    const urlM2 = text.match(/https?:\/\/[^\s]*youtu[^\s]+/)
+                    if (!urlM2) { await reply('📝 Include the YouTube URL: *Bera transcript https://youtu.be/...*'); return }
+                    await react('📝')
+                    const { runCommand } = require('../Handler')
+                    await runCommand('transcript', urlM2[0], m, conn)
+                    await react('✅')
+                    return
+                }
+
                 // ══ AI TOGGLE (natural language) ════════════════════════
                 if (intent === 'ai_on' || intent === 'ai_off' || intent === 'ai_status') {
                     if (!isOwner) { await reply('❌ Owner only.'); return }
