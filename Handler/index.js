@@ -1522,9 +1522,28 @@ const handleMessage = async (conn, rawMsg) => {
                     const desc  = descM ? descM[1].trim() : text
                     try {
                         await react('🎨')
-                        const seed    = Math.floor(Math.random()*99999)
-                        const imgUrl  = 'https://image.pollinations.ai/prompt/' + encodeURIComponent(desc) + '?seed=' + seed + '&width=1024&height=1024&model=flux'
+                        const axios = require('axios')
+                        // Try Gifted Tech image endpoints (primary) → Pollinations last resort
+                        const IMG_ENDPOINTS = [
+                            'https://api.giftedtech.co.ke/api/ai/fluximg',
+                            'https://api.giftedtech.co.ke/api/ai/deepimg',
+                            'https://api.giftedtech.co.ke/api/ai/txt2img',
+                            'https://api.giftedtech.co.ke/api/ai/magicstudio',
+                        ]
+                        let imgUrl = null
+                        for (const endpoint of IMG_ENDPOINTS) {
+                            try {
+                                const r = await axios.get(endpoint, { params: { apikey: 'gifted', prompt: desc }, timeout: 30000 })
+                                const url = r.data?.result || r.data?.url || r.data?.image || r.data?.imageUrl
+                                if (url && typeof url === 'string' && url.startsWith('http')) { imgUrl = url; break }
+                            } catch {}
+                        }
+                        if (!imgUrl) {
+                            const seed = Math.floor(Math.random()*99999)
+                            imgUrl = 'https://image.pollinations.ai/prompt/' + encodeURIComponent(desc) + '?seed=' + seed + '&width=1024&height=1024&nologo=true'
+                        }
                         await conn.sendMessage(chat, { image: { url: imgUrl }, caption: '🎨 *' + desc + '*' }, { quoted: m })
+                        await react('✅')
                     } catch(e) { await reply('❌ Image gen error: ' + e.message) }
                     return
                 }
