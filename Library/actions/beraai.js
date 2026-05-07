@@ -106,10 +106,12 @@ const parseAiText = (raw) => {
 }
 
 const callPollinationsModel = (messages, model, timeoutMs) => {
+    // FIX: was method:'GET' with req.write(body) — GET requests silently discard the body,
+    // so the API never received messages and always errored. Now POST to real Pollinations API.
     const body = JSON.stringify({ model, messages, seed: Math.floor(Math.random() * 99999) })
     return new Promise((resolve, reject) => {
         const req = require('https').request({
-            hostname: 'apis.xwolf.space', path: '/api/ai/gemini', method: 'GET',
+            hostname: 'text.pollinations.ai', path: '/openai', method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
                 'Content-Length': Buffer.byteLength(body),
@@ -124,6 +126,12 @@ const callPollinationsModel = (messages, model, timeoutMs) => {
                 if (res.statusCode >= 500)              return resolve('ERROR')
                 if (res.statusCode === 404 ||
                     res.statusCode === 400)              return resolve('ERROR')
+                // Parse OpenAI-style response (choices[0].message.content)
+                try {
+                    const json = JSON.parse(d)
+                    const text = json?.choices?.[0]?.message?.content || json?.choices?.[0]?.text
+                    if (text && text.trim().length > 1) return resolve(text.trim())
+                } catch {}
                 const raw = d.trim()
                 if (isPollinationsError(raw))           return resolve('ERROR')
                 // Strip reasoning_content blobs before returning
@@ -166,7 +174,8 @@ const callGiftedTech = async (userText, historyMessages, timeoutMs, systemPrompt
         'https://api.giftedtech.co.ke/api/ai/gpt4o-mini',// GPT-4o Mini
         'https://api.giftedtech.co.ke/api/ai/custom',    // Custom AI (accepts prompt param)
         'https://api.giftedtech.co.ke/api/ai/letmegpt',  // LetMeGPT
-        'https://apis.xwolf.space/api/ai/gemini', // Xwolf Gemini AI
+        // FIX: xwolf removed from here — it uses ?q= not ?apikey=gifted&q=
+        //      It is now called separately as callXwolf() in the callAI() chain
     ]
     for (const url of GT_CHAT_ENDPOINTS) {
         try {
@@ -277,6 +286,35 @@ const callApiskeith = async (messages, timeoutMs) => {
     return null
 }
 
+// ── Xwolf Gemini — dedicated GET with correct ?q= param ────────────────────
+// FIX: Previously xwolf was in GT_CHAT_ENDPOINTS with apikey=gifted (wrong params).
+// Xwolf only needs ?q= — this dedicated function ensures correct usage.
+const callXwolf = async (userText, historyMessages, timeoutMs, systemPrompt) => {
+    try {
+        const histCtx = (historyMessages || [])
+            .filter(m => m.role !== 'system')
+            .slice(-4)
+            .map(m => (m.role === 'user' ? 'User' : 'Bera AI') + ': ' + String(m.content || '').slice(0, 200))
+            .join('\n')
+        const identity = systemPrompt && systemPrompt.length > 100
+            ? systemPrompt.slice(0, 4000)
+            : 'You are Bera AI, a smart WhatsApp assistant built by Bera Tech. Always say your name is Bera AI.'
+        const userPart = String(userText || '').slice(0, 800)
+        const q = histCtx
+            ? identity + '\n\nConversation:\n' + histCtx + '\nUser: ' + userPart + '\nBera AI:'
+            : identity + '\n\nUser: ' + userPart + '\nBera AI:'
+        const r = await require('axios').get('https://apis.xwolf.space/api/ai/gemini', {
+            params: { q: q.slice(0, 3000) },
+            timeout: timeoutMs || 15000
+        })
+        const text = r.data?.result || r.data?.response || r.data?.answer ||
+                     (typeof r.data === 'string' ? r.data : null)
+        const clean = text && parseAiText(text)
+        if (clean && clean.length > 1 && !String(clean).includes('<!DOCTYPE')) return clean.trim()
+    } catch {}
+    return null
+}
+
 const callAI = async (messages, timeoutMs) => {
     const lastUser = [...messages].reverse().find(m => m.role === 'user')?.content || ''
     const historyMsgs = messages.filter(m => m.role !== 'system')
@@ -292,7 +330,13 @@ const callAI = async (messages, timeoutMs) => {
         if (gifted) return gifted
     }
 
-    // ── SECONDARY: apiskeith fast GET ─────────────────────────────────────────
+    // ── SECONDARY: Xwolf Gemini (correct ?q= params, reliable fallback) ─────────
+    if (lastUser) {
+        const xwolf = await callXwolf(lastUser, historyMsgs, Math.min(timeoutMs || 15000, 15000), systemContent)
+        if (xwolf) return xwolf
+    }
+
+    // ── TERTIARY: apiskeith fast GET ──────── ─────────────────────────────────────────
     if (lastUser) {
         const fast = await callApiskeithFast(lastUser, Math.min(timeoutMs || 12000, 12000), systemContent)
         if (fast) return fast
