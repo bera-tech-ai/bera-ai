@@ -878,7 +878,8 @@ const handleMessage = async (conn, rawMsg) => {
             // Toggle: settings.beraTrigger (default ON). When false, "bera <text>" without prefix is ignored.
             const _beraTriggerOn   = global.db?.data?.settings?.beraTrigger !== false
             const _agentBeraCall  = _beraTriggerOn && text && /\bbera\b/i.test(text)
-            const _agentAllowed   = _agentMentioned || _agentBeraCall
+            const _agentWordCall  = text && /^agent[\s,:.]+/i.test(text)
+            const _agentAllowed   = _agentMentioned || _agentBeraCall || _agentWordCall
             if (!m.fromMe && text && _agentAllowed) {
                 const { detectIntent } = require('../Library/router')
                 const intent = detectIntent(text)
@@ -2748,7 +2749,7 @@ const handleMessage = async (conn, rawMsg) => {
                     conn.sendPresenceUpdate('composing', chat).catch(() => {})
                     react('🤖')
                     // Strip the leading "Bera" so the AI sees the real instruction
-                    const cleaned = text.replace(/^\s*bera[,:\s]+/i, '').trim() || text
+                    const cleaned = text.replace(/^\s*bera[,:\s]+/i, '').replace(/^\s*agent[,:\s]+/i, '').trim() || text
                     const result = await generateAdvancedReply(cleaned, chat, conn, m, { agentMode: true, MAX_LOOPS: 12 })
                     if (result && result.success && result.reply) {
                         await reply(result.reply)
