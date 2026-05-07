@@ -522,6 +522,101 @@ const executeStep = async (step, conn, chat, m) => {
                 const results = r.data?.results || r.data || []
                 return { success: true, output: Array.isArray(results) ? results.slice(0,3).map(x=>`• ${x.title}: ${x.body||x.snippet||''}`).join('\n') : String(results).slice(0,500), desc }
             }
+            // ── GROUP MANAGEMENT ─────────────────────────────────────────────
+            case 'group_close':
+            case 'close_group':
+            case 'group_lock':
+            case 'group_mute': {
+                if (!args.conn || !args.chat) return { success: false, output: 'Need conn and chat for group actions', desc }
+                try {
+                    await args.conn.groupSettingUpdate(args.chat, 'announcement')
+                    return { success: true, output: '🔇 Group closed — only admins can send messages now.', desc }
+                } catch(e) { return { success: false, output: 'Failed: ' + e.message, desc } }
+            }
+            case 'group_open':
+            case 'open_group':
+            case 'group_unlock':
+            case 'group_unmute': {
+                if (!args.conn || !args.chat) return { success: false, output: 'Need conn and chat for group actions', desc }
+                try {
+                    await args.conn.groupSettingUpdate(args.chat, 'not_announcement')
+                    return { success: true, output: '🔊 Group opened — everyone can send messages.', desc }
+                } catch(e) { return { success: false, output: 'Failed: ' + e.message, desc } }
+            }
+            case 'group_kick':
+            case 'kick_member': {
+                if (!args.conn || !args.chat) return { success: false, output: 'Need conn and chat', desc }
+                const tgtK = args.target || args.jid
+                if (!tgtK) return { success: false, output: 'Provide target jid', desc }
+                try {
+                    await args.conn.groupParticipantsUpdate(args.chat, [tgtK], 'remove')
+                    return { success: true, output: '✅ Kicked @' + tgtK.replace(/@.+/, ''), desc }
+                } catch(e) { return { success: false, output: 'Failed: ' + e.message, desc } }
+            }
+            case 'group_add':
+            case 'add_member': {
+                if (!args.conn || !args.chat) return { success: false, output: 'Need conn and chat', desc }
+                let tgtA = args.target || args.jid
+                if (!tgtA && args.number) tgtA = args.number.replace(/[^0-9]/g, '') + '@s.whatsapp.net'
+                if (!tgtA) return { success: false, output: 'Provide target number', desc }
+                try {
+                    await args.conn.groupParticipantsUpdate(args.chat, [tgtA], 'add')
+                    return { success: true, output: '✅ Added to group.', desc }
+                } catch(e) { return { success: false, output: 'Failed: ' + e.message, desc } }
+            }
+            case 'group_promote':
+            case 'promote_member': {
+                if (!args.conn || !args.chat) return { success: false, output: 'Need conn and chat', desc }
+                const tgtP = args.target || args.jid
+                if (!tgtP) return { success: false, output: 'Provide target jid', desc }
+                try {
+                    await args.conn.groupParticipantsUpdate(args.chat, [tgtP], 'promote')
+                    return { success: true, output: '✅ Promoted to admin.', desc }
+                } catch(e) { return { success: false, output: 'Failed: ' + e.message, desc } }
+            }
+            case 'group_demote':
+            case 'demote_member': {
+                if (!args.conn || !args.chat) return { success: false, output: 'Need conn and chat', desc }
+                const tgtD = args.target || args.jid
+                if (!tgtD) return { success: false, output: 'Provide target jid', desc }
+                try {
+                    await args.conn.groupParticipantsUpdate(args.chat, [tgtD], 'demote')
+                    return { success: true, output: '✅ Demoted from admin.', desc }
+                } catch(e) { return { success: false, output: 'Failed: ' + e.message, desc } }
+            }
+            case 'group_tagall': {
+                if (!args.conn || !args.chat) return { success: false, output: 'Need conn and chat', desc }
+                try {
+                    const meta = await args.conn.groupMetadata(args.chat)
+                    const members = meta.participants.map(p => p.id)
+                    const msg = args.message || args.text || '📢 Attention everyone!'
+                    const mentionText = members.map((id,i) => (i+1) + '. @' + id.split('@')[0]).join('
+')
+                    await args.conn.sendMessage(args.chat, { text: msg + '
+
+' + mentionText, mentions: members })
+                    return { success: true, output: '✅ Tagged all ' + members.length + ' members.', desc }
+                } catch(e) { return { success: false, output: 'Failed: ' + e.message, desc } }
+            }
+            case 'group_link':
+            case 'get_group_link': {
+                if (!args.conn || !args.chat) return { success: false, output: 'Need conn and chat', desc }
+                try {
+                    const code = await args.conn.groupInviteCode(args.chat)
+                    return { success: true, output: '🔗 https://chat.whatsapp.com/' + code, desc }
+                } catch(e) { return { success: false, output: 'Failed: ' + e.message, desc } }
+            }
+            // ── RUN ANY BOT COMMAND ──────────────────────────────────────────
+            case 'run_command': {
+                try {
+                    const { runCommand } = require('../Handler')
+                    const cmdName = args.command || args.cmd
+                    const cmdArgs = args.args ? (Array.isArray(args.args) ? args.args.join(' ') : String(args.args)) : ''
+                    if (!args.m || !args.conn) return { success: false, output: 'Missing conn/m for run_command', desc }
+                    const r = await runCommand(cmdName, cmdArgs, args.m, args.conn)
+                    return { success: r.success, output: r.message || r.error || 'Done', desc }
+                } catch(e) { return { success: false, output: 'run_command error: ' + e.message, desc } }
+            }
             default: return { success: false, output: `Unknown action: ${action}`, desc }
         }
     } catch (e) {
