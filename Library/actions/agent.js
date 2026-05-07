@@ -3,34 +3,23 @@ const { exec } = require('child_process')
 const fs   = require('fs')
 const path = require('path')
 
-// ── xWolf Gemini API ───────────────────────────────────────────────────────────
-const XWOLF_GEMINI_URL = 'https://apis.xwolf.space/api/ai/gemini'
+// ── Pollinations AI ───────────────────────────────────────────────────────────
+const POLLINATIONS_URL = 'https://text.pollinations.ai/'
 
 const callPollinations = async (systemPrompt, userMsg, model = 'openai') => {
     try {
-        // Build the query with system prompt and user message
-        let query = userMsg
-        if (systemPrompt) {
-            query = `${systemPrompt}\n\n${userMsg}`
-        }
-        
-        const url = `${XWOLF_GEMINI_URL}?q=${encodeURIComponent(query)}`
-        const res = await axios.get(url, {
-            headers: { 
-                'User-Agent': 'Mozilla/5.0 (compatible; BeraBot/1.0)',
-                'Accept': 'application/json'
-            },
-            timeout: 45000
+        const res = await axios.post(POLLINATIONS_URL, {
+            model,
+            messages: [
+                { role: 'system', content: systemPrompt },
+                { role: 'user',   content: userMsg }
+            ],
+            seed: Math.floor(Math.random() * 9999)
+        }, {
+            headers: { 'Content-Type': 'application/json', 'Referer': 'https://bera-ai.app', 'Origin': 'https://bera-ai.app' },
+            timeout: 45000, responseType: 'text'
         })
-        
-        // Handle the response format: {"status":true,"creator":"...","result":"..."}
-        if (res.data && res.data.status === true && res.data.result) {
-            return { success: true, text: res.data.result.trim() }
-        } else if (typeof res.data === 'string') {
-            return { success: true, text: res.data.trim() }
-        } else {
-            return { success: true, text: JSON.stringify(res.data) }
-        }
+        return { success: true, text: typeof res.data === 'string' ? res.data.trim() : JSON.stringify(res.data) }
     } catch (e) {
         return { success: false, error: e.message }
     }
@@ -389,7 +378,7 @@ const githubTokenRegen = async (tokenInDB) => {
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-//  AGENT PLANNER (xWolf Gemini AI)
+//  AGENT PLANNER (Pollinations AI)
 // ══════════════════════════════════════════════════════════════════════════════
 
 const PLAN_PROMPT = `You are Bera AI's action planner. Given a user task, return ONLY strict JSON — no markdown.
