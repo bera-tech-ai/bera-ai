@@ -585,20 +585,17 @@ const executeStep = async (step, conn, chat, m) => {
                 } catch(e) { return { success: false, output: 'Failed: ' + e.message, desc } }
             }
             case 'group_tagall': {
-                if (!args.conn || !args.chat) return { success: false, output: 'Need conn and chat', desc }
-                try {
-                    const meta = await args.conn.groupMetadata(args.chat)
-                    const members = meta.participants.map(p => p.id)
-                    const msg = args.message || args.text || '📢 Attention everyone!'
-                    const mentionText = members.map((id,i) => (i+1) + '. @' + id.split('@')[0]).join('
-')
-                    await args.conn.sendMessage(args.chat, { text: msg + '
-
-' + mentionText, mentions: members })
-                    return { success: true, output: '✅ Tagged all ' + members.length + ' members.', desc }
-                } catch(e) { return { success: false, output: 'Failed: ' + e.message, desc } }
-            }
-            case 'group_link':
+    if (!args.conn || !args.chat) return { success: false, output: 'Need conn and chat', desc }
+    try {
+        const meta = await args.conn.groupMetadata(args.chat)
+        const members = meta.participants.map(p => p.id)
+        const msg = args.message || args.text || '📢 Attention everyone!'
+        const mentionText = members.map((id,i) => (i+1) + '. @' + id.split('@')[0]).join('\n')
+        await args.conn.sendMessage(args.chat, { text: msg + '\n\n' + mentionText, mentions: members })
+        return { success: true, output: '✅ Tagged all ' + members.length + ' members.', desc }
+    } catch(e) { return { success: false, output: 'Failed: ' + e.message, desc } }
+           
+            } case 'group_link':
             case 'get_group_link': {
                 if (!args.conn || !args.chat) return { success: false, output: 'Need conn and chat', desc }
                 try {
