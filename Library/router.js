@@ -252,7 +252,7 @@ const detectIntent = (text) => {
 
     // ── Shell ────────────────────────────────────────────────────────────────
     if (/\b(run|execute|exec|terminal|bash|shell|command)\b.{0,20}\b(this|command|script)\b/.test(t) ||
-        /^(pwd|cd |mkdir|rm |echo |npm |node |git |pip |python |chmod |touch |mv |cp )/.test(t)) return 'shell'
+        /^(pwd|cd |mkdir|rm |echo |npm |node |git |pip |python |chmod |touch |mv |cp |pm2 |docker |ls |cat |grep |kill |ps |top |df |du |curl |wget )/.test(t)) return 'shell'
 
     // ── Agent ────────────────────────────────────────────────────────────────
     if (/\b(agent|automate|do it all|handle everything|take care of|multi.?step|plan and execute)\b/.test(t)) return 'agent'
@@ -339,7 +339,9 @@ const detectIntent = (text) => {
     if (/\b(?:bot|bera)\s+(?:status|stats|info|uptime|health)\b/i.test(t) || /\bhow\s+is\s+(?:the\s+)?bot\b/i.test(t)) return 'bot_status'
 
     // ── Media/download ──────────────────────────────────────────────────
-    if (/\b(?:play|send|download|get)\s+(?:music|song|audio|track)/i.test(t) || /\bsend\s+me\s+(?:the\s+)?song/i.test(t)) return 'music'
+    if (/\b(?:play|send|download|get|find|search|look)\s+(?:me\s+)?(?:the\s+)?(?:music|song|audio|track|banger)/i.test(t) ||
+        /\bsend\s+me\s+(?:the\s+)?song/i.test(t) ||
+        /\bfind\s+(?:me\s+)?(?:a\s+|the\s+)?(?:music|song|audio|track)/i.test(t)) return 'music'
     if (/\b(?:generate|create|make|draw)\s+(?:an?\s+)?(?:image|photo|picture|art|pic)/i.test(t)) return 'image_gen'
     if (/\b(?:download|get|grab|fetch)\s+(?:video|yt|youtube)/i.test(t)) return 'download'
     if (/\b(?:translate)\b/i.test(t)) return 'translate'
@@ -657,6 +659,22 @@ const detectIntent = (text) => {
     if (/\b(explain|analyze|analyse|walk\s+(me\s+)?through)\b.{0,20}\b(this|the|my)\b.{0,10}\b(code|script|function|snippet|class|method)?\b/i.test(t) ||
         /\bwhat\s+does\s+(this|the)\s+(code|script|function|snippet)\s+(do|mean|say)\b/i.test(t)) return 'code_explain'
 
+    if (/\b(?:pm2\s+list|list\s+pm2|show\s+(?:all\s+)?processes?|running\s+processes?)\b/i.test(t)) return 'pm2_list'
+    if (/\b(?:pm2\s+restart|restart\s+(?:bot|pm2|process|server))\b/i.test(t)) return 'pm2_restart'
+    if (/\b(?:pm2\s+stop|stop\s+(?:the\s+)?(?:bot|process|pm2))\b/i.test(t)) return 'pm2_stop'
+    if (/\b(?:pm2\s+logs?|(?:show|get|read|fetch|tail)\s+(?:pm2\s+)?logs?)\b/i.test(t)) return 'pm2_logs'
+    if (/\b(?:system|server|cpu|memory|ram|disk)\s+(?:info|usage|stats?|status|monitor)\b/i.test(t)) return 'sys_info'
+    if (/\b(?:install|npm\s+install|add\s+package)\s+\S+/i.test(t)) return 'npm_install'
+    if (/\b(?:git\s+clone|clone\s+(?:this\s+)?(?:repo|repository))\b/i.test(t)) return 'git_clone'
+    if (/\b(?:read|cat|view|open|show|print)\s+(?:the\s+)?(?:file|log)\s+\S+/i.test(t)) return 'read_file'
+    if (/\b(?:download|dl|fetch|get)\s+(?:youtube|yt)\b/i.test(t)) return 'yt'
+    if (/\btiktok\b.{0,20}\b(?:download|dl|get|save)\b/i.test(t) || /\b(?:download|dl|get|save)\b.{0,20}\btiktok\b/i.test(t)) return 'tiktok'
+    if (/\b(?:convert|change|turn)\s+(?:this\s+)?sticker\s+(?:to|into)\s+(?:image|photo|img)\b/i.test(t)) return 'sticker_to_img'
+    if (/\b(?:joke|tell\s+(?:me\s+a\s+)?(?:funny|joke)|make\s+me\s+laugh)\b/i.test(t)) return 'fun_joke'
+    if (/\b(?:quote|inspire\s+me|motivat(?:e|ional)\s+quote|life\s+quote)\b/i.test(t)) return 'fun_quote'
+    if (/\b(?:flip\s+(?:a\s+)?coin|heads\s+or\s+tails|coin\s+(?:toss|flip))\b/i.test(t)) return 'fun_coin'
+    if (/\b(?:roll\s+(?:a\s+)?dice|dice\s+roll)\b/i.test(t)) return 'fun_dice'
+    if (/\b(?:calculator|calculate|math|compute)\b.{0,30}[0-9]/i.test(t)) return 'calculate'
     return 'chat'
 }
 
