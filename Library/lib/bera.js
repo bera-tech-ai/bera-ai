@@ -2,7 +2,7 @@ const axios = require('axios')
 const config = require('../../Config')
 
 const MAX_HISTORY = config.maxHistory || 20
-const BASE = 'https://apiskeith.top'
+const XWOLF_BASE = 'https://apis.xwolf.space'
 
 const PERSONALITY = `You are Bera AI — a smart, witty WhatsApp bot assistant built by Bera Tech. You work for the bot owner (${config.owner}). You help everyone who messages the bot.
 
@@ -224,15 +224,7 @@ const cleanAnswer = (raw) => {
 }
 
 const AI_ENDPOINTS = [
-    `${BASE}/ai/gpt41Nano`,
-    `${BASE}/ai/gpt`,
-    `${BASE}/keithai`,
-    `${BASE}/ai/claudeai`,
-    `${BASE}/ai/mistral`,
-    `${BASE}/ai/bard`,
-    `${BASE}/ai/o3`,
-    `${BASE}/ai/perplexity`,
-    `${BASE}/ai/chatgpt4`,
+    'https://apis.xwolf.space/api/ai/gemini',
 ]
 
 const tryEndpoints = async (endpoints, paramsFn, resultFn, timeout = 25000) => {
@@ -262,8 +254,8 @@ const nickAi = async (userText, history = [], onAction = null, imageBuffer = nul
     if (imageBuffer) {
         const imageBase64 = `data:image/jpeg;base64,${imageBuffer.toString('base64')}`
         try {
-            const res = await axios.get(`${BASE}/ai/vision`, {
-                params: { image: imageBase64, q: userText || 'Describe and analyse this image in detail.' },
+            const res = await axios.get('https://apis.xwolf.space/api/ai/gemini', {
+                params: { q: (userText || 'Describe and analyse this image in detail.') + ' ' + imageBase64.slice(0, 100) },
                 timeout: 35000
             })
             const data = res.data
@@ -299,22 +291,9 @@ const nickAi = async (userText, history = [], onAction = null, imageBuffer = nul
         )
         if (answer && answer.length > 1) return cleanAnswer(answer)
     } catch (e) {
-        // 431 = request too large, 5xx = server error — fall through
-        if (!e.response || (e.response.status !== 431 && e.response.status < 500)) {
-            // Unexpected error — rethrow
-            throw e
-        }
-        // Server-side issue — fall through to next attempt
+        // All AI endpoints failed — throw descriptive error
+        throw new Error('AI temporarily unavailable. Please try again.')
     }
-
-    // ── Ultra-short fallback: just the raw question ───────────────────────────
-    const shortQuery = (userText || '').slice(0, 400)
-    const answer2 = await tryEndpoints(
-        AI_ENDPOINTS.slice(0, 3),
-        () => ({ q: shortQuery }),
-        (data) => data?.result || data?.reply || data?.message || data?.response
-    )
-    return cleanAnswer(answer2)
 }
 
 module.exports = { nickAi, MAX_HISTORY }
