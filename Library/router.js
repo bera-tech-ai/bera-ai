@@ -586,9 +586,13 @@ const detectIntent = (text) => {
         /\badd\s+(\+?\d{7,})\b/i.test(t)) return 'group_add'
     if (/\b(promote|make\s+admin|give\s+admin|add\s+admin)\s+(@\S+|\w+)/i.test(t)) return 'group_promote'
     if (/\b(demote|remove\s+admin|take\s+admin|strip\s+admin)\s+(@\S+|\w+)/i.test(t)) return 'group_demote'
-    if (/\b(mute|lock|close)\s+(the\s+)?group\b/i.test(t) ||
+    if (/\b(mute|lock|close)\s+(the\s+|this\s+|a\s+|our\s+|de\s+)?group\b/i.test(t) ||
+        /\bgroup\s*(mute|lock|close|locked|muted|closed)\b/i.test(t) ||
+        /\bclose\s+(this|the|our|a)\s+group\b/i.test(t) ||
         /\bonly\s+admins?\s+(can\s+)?send\b/i.test(t)) return 'group_mute'
-    if (/\b(unmute|unlock|open)\s+(the\s+)?group\b/i.test(t) ||
+    if (/\b(unmute|unlock|open)\s+(the\s+|this\s+|a\s+|our\s+)?group\b/i.test(t) ||
+        /\bgroup\s*(unmute|unlock|open|opened|unlocked)\b/i.test(t) ||
+        /\bopen\s+(this|the|our|a)\s+group\b/i.test(t) ||
         /\beveryone\s+can\s+send\b/i.test(t)) return 'group_unmute'
     if (/\b(group\s+link|invite\s+link|get\s+(the\s+)?link)\b/i.test(t)) return 'group_link'
     if (/\b(tag\s+all|mention\s+all|ping\s+all|notify\s+all|@\s*everyone)\b/i.test(t)) return 'group_tagall'
