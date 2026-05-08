@@ -28,8 +28,8 @@ const runBash = (cmd, timeoutMs) => new Promise(resolve => {
 // ── Web search (apiskeith + fallback) ────────────────────────────────────────
 const webSearch = async (query) => {
     const endpoints = [
+        { base: 'https://apis.xwolf.space', path: '/api/search/web' },
         { base: 'https://apiskeith.top', path: '/search/web' },
-        { base: 'https://apiskeith.top', path: '/search/google' },
     ]
     for (const ep of endpoints) {
         try {
@@ -324,16 +324,16 @@ const callAI = async (messages, timeoutMs) => {
     // Pass the system prompt through so agent-mode instructions and tool list
     // travel with every request, not just the POST endpoint.
 
-    // ── PRIMARY: Gifted Tech API ──────────────────────────────────────────────
-    if (lastUser) {
-        const gifted = await callGiftedTech(lastUser, historyMsgs, Math.min(timeoutMs || 10000, 10000), systemContent)
-        if (gifted) return gifted
-    }
-
-    // ── SECONDARY: Xwolf Gemini (correct ?q= params, reliable fallback) ─────────
+    // ── PRIMARY: Xwolf Gemini — fastest and most reliable ─────────────────────
     if (lastUser) {
         const xwolf = await callXwolf(lastUser, historyMsgs, Math.min(timeoutMs || 15000, 15000), systemContent)
         if (xwolf) return xwolf
+    }
+
+    // ── SECONDARY: Gifted Tech API ────────────────────────────────────────────
+    if (lastUser) {
+        const gifted = await callGiftedTech(lastUser, historyMsgs, Math.min(timeoutMs || 10000, 10000), systemContent)
+        if (gifted) return gifted
     }
 
     // ── TERTIARY: apiskeith fast GET ──────── ─────────────────────────────────────────
