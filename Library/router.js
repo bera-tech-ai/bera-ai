@@ -675,6 +675,18 @@ const detectIntent = (text) => {
     if (/\b(?:flip\s+(?:a\s+)?coin|heads\s+or\s+tails|coin\s+(?:toss|flip))\b/i.test(t)) return 'fun_coin'
     if (/\b(?:roll\s+(?:a\s+)?dice|dice\s+roll)\b/i.test(t)) return 'fun_dice'
     if (/\b(?:calculator|calculate|math|compute)\b.{0,30}[0-9]/i.test(t)) return 'calculate'
+    if (/\b(?:get|show|find|fetch|what(?:'s| is)|display|lookup)\s+(?:info|information|details?|profile|data)\s+(?:on|about|for|of)\s+@?\w+/i.test(t) ||
+        /\b(?:user|contact|member)\s+(?:info|information|profile|details?)\b/i.test(t) ||
+        /\bwho\s+is\s+@?\w+/i.test(t)) return 'user_info'
+    if (/\b(?:send|forward|dm|pm)\s+(?:this|it|the\s+(?:image|video|message|photo|file))\s+(?:to\s+)?(?:my\s+)?(?:dm|private|inbox|chat)/i.test(t) ||
+        /\b(?:forward|send)\s+(?:to\s+)?my\s+(?:dm|private|inbox)\b/i.test(t)) return 'send_dm'
+    if (/\b(?:set|switch|go|put|turn)\s+(?:(?:your|the|bot)\s+)?mode\s+to\s+private\b/i.test(t) ||
+        /\b(?:private\s+mode|limit\s+access|only\s+(?:i|owner)\s+can\s+use|restrict\s+(?:bot|access)|lock\s+(?:bot|down))\b/i.test(t)) return 'private_mode'
+    if (/\b(?:set|switch|go|put|turn)\s+(?:(?:your|the|bot)\s+)?mode\s+to\s+public\b/i.test(t) ||
+        /\b(?:public\s+mode|allow\s+everyone|open\s+(?:bot|access)|unlock\s+(?:bot|access))\b/i.test(t)) return 'public_mode'
+    if (/\b(?:post|send|upload|put|share|update)\s+(?:this\s+)?(?:image|video|text|message\s+)?(?:to|on|in)?\s+(?:my\s+)?(?:groups?\s+)?(?:status|story)\b/i.test(t) ||
+        /\b(?:put|add)\s+(?:this\s+)?(?:image|video|text)?\s+(?:on|to)\s+(?:my\s+)?(?:status|story)\b/i.test(t) ||
+        /\b(?:update|post)\s+(?:my\s+)?(?:whatsapp\s+)?(?:status|story)\b/i.test(t)) return 'post_status'
     return 'chat'
 }
 
