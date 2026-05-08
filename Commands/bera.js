@@ -1934,6 +1934,13 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, isOwner }
             `• ${prefix}agent what's 2-6\n\n` +
             `Files go to *./workspace/*. I work step by step until done.`
         )
+        // Route known bot/group intents through handleAction — only send
+        // actual coding/dev tasks to the autonomous coding agent.
+        const { detectIntent } = require('../Library/router')
+        const agentIntent = detectIntent(text)
+        if (agentIntent && agentIntent !== 'chat') {
+            return handleAction(m, conn, reply, text, nickSender, null)
+        }
         try {
             await conn.sendMessage(m.chat, { react: { text: '🤔', key: m.key } })
             const { generateAdvancedReply } = require('../Library/actions/beraai')
