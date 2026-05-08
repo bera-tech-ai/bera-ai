@@ -1239,19 +1239,42 @@ Start immediately with the code — no lengthy intro.`
             '┃ I\'m Bera AI — your intelligent WhatsApp assistant.\n' +
             '┃ Here\'s a quick overview of what I can do:\n' +
             '┃\n' +
-            '┃ 🎵 *Music* — play/find any song, lyrics, Spotify\n' +
-            '┃ 🎨 *AI Images* — generate images from descriptions\n' +
-            '┃ 👁️ *Vision* — analyze & describe images you send\n' +
-            '┃ 🌐 *Search* — Google, Wikipedia, weather, define words\n' +
-            '┃ 🌍 *Translate* — translate to/from any language\n' +
-            '┃ 📥 *Download* — YouTube, TikTok, Instagram, Twitter, Spotify\n' +
-            '┃ ⚽ *Sports* — live scores, predictions, league tables\n' +
-            '┃ 🛠️ *Tools* — remove BG, QR codes, screenshots, OCR\n' +
-            '┃ 📦 *Git/GitHub* — clone, push, create/delete repos\n' +
-            '┃ 💻 *Shell* — run terminal commands directly\n' +
-            '┃ 📁 *Files* — read, create, edit workspace files\n' +
-            '┃ 🖥️ *Panel* — control your Pterodactyl servers\n' +
-            '┃ 🤖 *AI Chat* — code, writing, math, anything\n' +
+            '┃ Just say *Bera* or *agent* + your request (no dot needed!)\n' +
+                        '┃\n' +
+                        '┃ 🎵 *Music* — agent find me [song name]\n' +
+                        '┃ 🎼 *Lyrics* — agent lyrics [song]\n' +
+                        '┃ 🌤️ *Weather* — agent weather in [city]\n' +
+                        '┃ 📖 *Wikipedia* — agent who is [person]\n' +
+                        '┃ 📚 *Dictionary* — agent define [word]\n' +
+                        '┃ 🎨 *AI Images* — agent generate image of [description]\n' +
+                        '┃ 👁️ *Vision* — send image + bera describe this\n' +
+                        '┃ 🌐 *Search* — agent search [query]\n' +
+                        '┃ 🌍 *Translate* — agent translate hello to swahili\n' +
+                        '┃ 📥 *YouTube* — agent youtube download [query/url]\n' +
+                        '┃ 📥 *TikTok* — agent download tiktok [url]\n' +
+                        '┃ 🔢 *Calculator* — agent calculate 25 * 4 + 10\n' +
+                        '┃ 🎲 *Fun* — agent joke / flip coin / roll dice\n' +
+                        '┃ 💬 *Quotes* — agent inspire me\n' +
+                        '┃ 🐙 *GitHub* — agent github user [username]\n' +
+                        '┃ 💻 *Shell* — agent run: [command]\n' +
+                        '┃ 📋 *PM2* — agent pm2 list / pm2 logs / pm2 restart\n' +
+                        '┃ 🖥️ *System* — agent system info\n' +
+                        '┃ 📦 *NPM* — agent install [package]\n' +
+                        '┃ 📁 *Files* — agent read file [filename]\n' +
+                        '┃ 🔗 *Group* — agent close/open this group\n' +
+                        '┃ 🖥️ *Panel* — agent list servers / restart bot\n' +
+
+
+
+
+
+
+
+
+
+
+
+
             '┃\n' +
             '┃ 📋 *Full command list:* Type *.menu*\n' +
             '╰══════════════════⊷'
