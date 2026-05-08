@@ -776,6 +776,8 @@ const handleMessage = async (conn, rawMsg) => {
         const chat = m.chat
 
         const { authorized, isOwner } = isAuthorized(sender)
+        // Private mode — block non-owners when enabled
+        if (global.db?.data?.settings?.privateMode && !isOwner && !m.fromMe) return
 
         const existingUser = global.db?.data?.users?.[sender]
         if (existingUser?.banned) return
@@ -1650,6 +1652,116 @@ const handleMessage = async (conn, rawMsg) => {
                     return
                 }
 
+
+                // ══ AGENT: USER INFO ══════════════════════════════════════════
+                if (intent === 'user_info') {
+                    const mentions = m.message?.extendedTextMessage?.contextInfo?.mentionedJid || []
+                    const target = mentions[0] || m.quoted?.sender || null
+                    if (!target) { await reply('❓ Mention a user. E.g: *Bera get info on @bruce*'); return }
+                    try {
+                        await react('👤')
+                        const jid = target.includes('@') ? target : target + '@s.whatsapp.net'
+                        const number = jid.split('@')[0]
+                        const [exists] = await conn.onWhatsApp(jid).catch(() => [null])
+                        const status  = await conn.fetchStatus(jid).catch(() => null)
+                        const ppUrl   = await conn.profilePictureUrl(jid, 'image').catch(() => null)
+                        const name    = conn.contacts?.[jid]?.name || conn.contacts?.[jid]?.notify || number
+                        const msg =
+                            '╭══〘 *👤 USER INFO* 〙═⊷\n' +
+                            '┃ 📱 Number: *+' + number + '*\n' +
+                            '┃ 🪪 Name: *' + name + '*\n' +
+                            '┃ ✅ On WhatsApp: *' + (exists?.exists ? 'Yes' : 'Unknown') + '*\n' +
+                            (status?.status ? '┃ 💬 About: _' + String(status.status).slice(0, 100) + '_\n' : '') +
+                            '╰══════════════════⊷'
+                        if (ppUrl) {
+                            await conn.sendMessage(chat, { image: { url: ppUrl }, caption: msg }, { quoted: m })
+                        } else {
+                            await reply(msg)
+                        }
+                        await react('✅')
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: SEND TO DM ══════════════════════════════════════════
+                if (intent === 'send_dm') {
+                    const quoted = m.quoted
+                    if (!quoted) { await reply('❓ Quote a message/image and say: *Bera send this to my DM*'); return }
+                    try {
+                        await react('📩')
+                        const senderJid = m.sender || sender
+                        const qMime = quoted.mimetype || quoted.message?.imageMessage ? 'image' :
+                                      quoted.message?.videoMessage ? 'video' : 'text'
+                        if (qMime === 'image' || quoted.mimetype?.includes('image') || quoted.message?.imageMessage) {
+                            const buf = await conn.downloadMediaMessage({ key: quoted.key, message: quoted.message })
+                            await conn.sendMessage(senderJid, { image: buf, caption: quoted.text || quoted.caption || '📸 Sent via Bera Bot' })
+                        } else if (qMime === 'video' || quoted.mimetype?.includes('video') || quoted.message?.videoMessage) {
+                            const buf = await conn.downloadMediaMessage({ key: quoted.key, message: quoted.message })
+                            await conn.sendMessage(senderJid, { video: buf, caption: quoted.text || quoted.caption || '🎬 Sent via Bera Bot' })
+                        } else if (quoted.text || quoted.body) {
+                            await conn.sendMessage(senderJid, { text: (quoted.text || quoted.body) + '\n\n_Forwarded via Bera Bot_' })
+                        } else {
+                            await reply('❓ I can only forward images, videos, or text to your DM.')
+                            return
+                        }
+                        await reply('✅ Sent to your DM!')
+                        await react('✅')
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: PRIVATE / PUBLIC MODE ══════════════════════════════
+                if (intent === 'private_mode') {
+                    if (!isOwner) { await reply('❌ Only the owner can change access mode.'); return }
+                    try {
+                        await react('🔒')
+                        if (!global.db?.data?.settings) global.db.data.settings = {}
+                        global.db.data.settings.privateMode = true
+                        await global.db?.write?.()
+                        await reply('🔒 *Private mode activated!*\nOnly you (the owner) can now interact with me. Everyone else will be ignored.')
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+                if (intent === 'public_mode') {
+                    if (!isOwner) { await reply('❌ Only the owner can change access mode.'); return }
+                    try {
+                        await react('🔓')
+                        if (!global.db?.data?.settings) global.db.data.settings = {}
+                        global.db.data.settings.privateMode = false
+                        await global.db?.write?.()
+                        await reply('🔓 *Public mode activated!*\nEveryone can now interact with me again.')
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: POST TO STATUS ══════════════════════════════════════
+                if (intent === 'post_status') {
+                    if (!isOwner) { await reply('❌ Only the owner can post to status.'); return }
+                    const quoted = m.quoted
+                    try {
+                        await react('📢')
+                        const contacts = Object.keys(conn.contacts || {}).filter(j => j.includes('@s.whatsapp.net') && j !== conn.user?.id)
+                        const statusJidList = [conn.user?.id, ...contacts.slice(0, 500)].filter(Boolean)
+                        if (quoted && (quoted.mimetype?.includes('image') || quoted.message?.imageMessage)) {
+                            const buf = await conn.downloadMediaMessage({ key: quoted.key, message: quoted.message })
+                            const caption = text.replace(/^(bera|agent)[\s,:.]+/i,'').replace(/\b(post|send|upload|put|share|update)\b.{0,15}\b(status|story)\b/gi,'').replace(/^\s*(this|the\s+image|image)?\s*/i,'').trim()
+                            await conn.sendMessage('status@broadcast', { image: buf, caption: caption || undefined }, { statusJidList })
+                            await reply('✅ *Image posted to your WhatsApp Status!* 🎉')
+                        } else if (quoted && (quoted.mimetype?.includes('video') || quoted.message?.videoMessage)) {
+                            const buf = await conn.downloadMediaMessage({ key: quoted.key, message: quoted.message })
+                            const caption = text.replace(/^(bera|agent)[\s,:.]+/i,'').replace(/\b(post|send|upload|put|share|update)\b.{0,15}\b(status|story)\b/gi,'').replace(/^\s*(this|the\s+video|video)?\s*/i,'').trim()
+                            await conn.sendMessage('status@broadcast', { video: buf, caption: caption || undefined }, { statusJidList })
+                            await reply('✅ *Video posted to your WhatsApp Status!* 🎉')
+                        } else {
+                            const statusText = (quoted?.text || quoted?.body || text.replace(/^(bera|agent)[\s,:.]+/i,'').replace(/\b(post|send|upload|put|share|update)\b.{0,15}\b(this\s+)?(text\s+)?(?:to\s+)?(?:my\s+)?(?:groups?\s+)?(?:status|story)\b/gi,'').replace(/^\s*(this|the\s+text|text)?\s*/i,'').trim())
+                            if (!statusText || statusText.length < 2) { await reply('❓ Provide text to post. E.g: *Bera post "Hello world!" to my status*'); return }
+                            await conn.sendMessage('status@broadcast', { text: statusText }, { statusJidList })
+                            await reply('✅ *Text posted to your WhatsApp Status!* 🎉')
+                        }
+                        await react('✅')
+                    } catch(e) { await reply('❌ Status post failed: ' + e.message) }
+                    return
+                }
 
                 // ══ AGENT: LYRICS ════════════════════════════════════════════
                 if (intent === 'lyrics' || intent === 'lyrics2') {
