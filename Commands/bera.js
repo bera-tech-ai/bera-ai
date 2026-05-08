@@ -1262,6 +1262,13 @@ Start immediately with the code — no lengthy intro.`
                         '┃ 📦 *NPM* — agent install [package]\n' +
                         '┃ 📁 *Files* — agent read file [filename]\n' +
                         '┃ 🔗 *Group* — agent close/open this group\n' +
+                        '┃ 📸 *Group Icon* — quote image + agent change group icon\n' +
+                        '┃ 👤 *User Info* — agent get info on @bruce\n' +
+                        '┃ 📩 *Send to DM* — quote anything + agent send this to my DM\n' +
+                        '┃ 🔒 *Private Mode* — agent set to private (owner only)\n' +
+                        '┃ 🔓 *Public Mode* — agent set to public (everyone)\n' +
+                        '┃ 📢 *Post Status* — agent post this image to my status\n' +
+                        '┃               — quote text + agent send this text to status\n' +
                         '┃ 🖥️ *Panel* — agent list servers / restart bot\n' +
 
 
