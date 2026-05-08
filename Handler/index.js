@@ -1502,8 +1502,8 @@ const handleMessage = async (conn, rawMsg) => {
                         await react('🎵')
                         const axios = require('axios')
                         const { downloadAudio } = require('../Library/actions/music')
-                        const sr = await axios.get('https://apiskeith.top/search/yts?q=' + encodeURIComponent(query), { timeout: 10000 })
-                        const results = sr.data?.result || []
+                        const sr = await axios.get('https://apis.xwolf.space/api/search/yt?q=' + encodeURIComponent(query), { timeout: 12000 })
+                        const results = sr.data?.result || sr.data?.data || sr.data?.results || []
                         if (!results.length) { await reply('❌ No results for "' + query + '". Try: *.play ' + query + '*'); return }
                         const song = results[0]
                         const songUrl = song.url || ('https://youtu.be/' + song.id)
@@ -1650,6 +1650,357 @@ const handleMessage = async (conn, rawMsg) => {
                     return
                 }
 
+
+                // ══ AGENT: LYRICS ════════════════════════════════════════════
+                if (intent === 'lyrics' || intent === 'lyrics2') {
+                    const qM = text.match(/(?:lyrics?|words?)\s+(?:for|of|to)?\s*(.+)/i) ||
+                                text.match(/(?:find|get|show|give)\s+(?:me\s+)?(?:the\s+)?lyrics?\s+(?:for|of|to)?\s*(.+)/i)
+                    const q = qM ? qM[1].trim() : text.replace(/^.*?(lyrics?|words?)\s*/i,'').trim() || text
+                    try {
+                        await react('🎼')
+                        const axios = require('axios')
+                        const r = await axios.get('https://api.giftedtech.co.ke/api/search/lyrics?apikey=gifted&songname=' + encodeURIComponent(q), { timeout: 15000 })
+                        const lyr = r.data?.result?.lyrics || r.data?.lyrics || r.data?.result
+                        if (lyr) {
+                            const title = r.data?.result?.title || r.data?.title || q
+                            const artist = r.data?.result?.artist || r.data?.artist || ''
+                            await reply('🎼 *' + title + (artist ? ' — ' + artist : '') + '*\n\n' + String(lyr).slice(0, 3500))
+                            await react('✅')
+                        } else { await reply('❌ Lyrics not found for *' + q + '*. Try: *.lyrics ' + q + '*') }
+                    } catch(e) { await reply('❌ Lyrics error: ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: WEATHER ════════════════════════════════════════════
+                if (intent === 'weather' || intent === 'weather2') {
+                    const locM = text.match(/weather\s+(?:in|at|for|of)?\s*([\w\s,]+?)(?:\?|$)/i) ||
+                                 text.match(/(?:what.?s|how.?s|check)\s+the\s+weather\s+(?:in|at|for)?\s*([\w\s,]+)/i)
+                    const loc  = (locM ? locM[1].trim() : 'Nairobi').replace(/^(the|a)\s+/i, '')
+                    try {
+                        await react('🌤️')
+                        const axios = require('axios')
+                        const r = await axios.get('https://wttr.in/' + encodeURIComponent(loc) + '?format=j1', { timeout: 10000 })
+                        const w = r.data?.current_condition?.[0]
+                        const area = r.data?.nearest_area?.[0]
+                        if (w) {
+                            const city = area?.areaName?.[0]?.value || loc
+                            const country = area?.country?.[0]?.value || ''
+                            await reply(
+                                '╭══〘 *🌤️ WEATHER — ' + city.toUpperCase() + '* 〙═⊷\n' +
+                                '┃ 🌡️ Temp: *' + w.temp_C + '°C* (' + w.temp_F + '°F)\n' +
+                                '┃ 💧 Humidity: *' + w.humidity + '%*\n' +
+                                '┃ 🌬️ Wind: *' + w.windspeedKmph + ' km/h*\n' +
+                                '┃ ☁️ Condition: *' + (w.weatherDesc?.[0]?.value || '?') + '*\n' +
+                                (country ? '┃ 📍 Country: ' + country + '\n' : '') +
+                                '╰══════════════════⊷'
+                            )
+                            await react('✅')
+                        } else { await reply('❌ Could not get weather for *' + loc + '*') }
+                    } catch(e) { await reply('❌ Weather error: ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: WIKIPEDIA ══════════════════════════════════════════
+                if (intent === 'wiki') {
+                    const qM = text.match(/(?:wiki(?:pedia)?|about|who\s+is|what\s+is|tell\s+me\s+about|information\s+(?:on|about))\s+(.+)/i)
+                    const q  = qM ? qM[1].trim() : text
+                    try {
+                        await react('📖')
+                        const axios = require('axios')
+                        const r = await axios.get('https://en.wikipedia.org/api/rest_v1/page/summary/' + encodeURIComponent(q), { timeout: 10000 })
+                        const d = r.data
+                        if (d?.extract) {
+                            await reply(
+                                '╭══〘 *📖 WIKIPEDIA* 〙═⊷\n' +
+                                '┃ *' + (d.title || q) + '*\n┃\n' +
+                                d.extract.slice(0, 1200).split('\n').map(l => '┃ ' + l).join('\n') +
+                                '\n╰══════════════════⊷'
+                            )
+                            await react('✅')
+                        } else { await reply('❌ No Wikipedia article found for *' + q + '*') }
+                    } catch(e) { await reply('❌ Wiki error: ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: DICTIONARY ══════════════════════════════════════════
+                if (intent === 'define' || intent === 'define2') {
+                    const wM = text.match(/(?:define|meaning\s+of|what\s+(?:does|is)\s+|dictionary\s+for)\s+([\w'-]+)/i)
+                    const w  = wM ? wM[1].trim() : text.split(/\s+/).pop()
+                    try {
+                        await react('📚')
+                        const axios = require('axios')
+                        const r = await axios.get('https://api.dictionaryapi.dev/api/v2/entries/en/' + encodeURIComponent(w), { timeout: 8000 })
+                        const entry = r.data?.[0]
+                        if (entry) {
+                            const meanings = entry.meanings?.slice(0, 3).map(m =>
+                                '*' + m.partOfSpeech + ':* ' + (m.definitions?.[0]?.definition || '')
+                            ).join('\n')
+                            await reply(
+                                '╭══〘 *📚 DEFINE: ' + w.toUpperCase() + '* 〙═⊷\n' +
+                                (entry.phonetic ? '┃ 🔊 ' + entry.phonetic + '\n┃\n' : '') +
+                                meanings.split('\n').map(l => '┃ ' + l).join('\n') + '\n' +
+                                '╰══════════════════⊷'
+                            )
+                            await react('✅')
+                        } else { await reply('❌ No definition found for *' + w + '*') }
+                    } catch(e) { await reply('❌ Dictionary error: ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: YOUTUBE DOWNLOAD ════════════════════════════════════
+                if (intent === 'yt' || intent === 'yt_audio' || intent === 'yt_video') {
+                    const urlM = text.match(/(https?:\/\/(?:www\.)?(?:youtube\.com\/watch\?v=|youtu\.be\/)([\w-]+)[^\s]*)/i)
+                    const qM   = text.match(/(?:youtube|yt)\s+(?:download|dl)?\s*(.+)/i) || text.match(/(?:download|dl)\s+(?:from\s+)?(?:youtube|yt)\s+(.+)/i)
+                    const url  = urlM ? urlM[1] : null
+                    const q    = qM ? qM[1].replace(/(https?:\/\/\S+)/g, '').trim() : null
+                    const isAudio = intent === 'yt_audio' || /\b(?:mp3|audio|music|song)\b/i.test(text)
+                    if (!url && !q) { await reply('❓ E.g: *agent youtube download Juice WRLD Legends*'); return }
+                    try {
+                        await react(isAudio ? '🎵' : '🎬')
+                        await reply('⏳ Searching and downloading...')
+                        const axios = require('axios')
+                        let dlUrl = url
+                        if (!dlUrl && q) {
+                            const sr = await axios.get('https://apis.xwolf.space/api/search/yt?q=' + encodeURIComponent(q), { timeout: 10000 }).catch(() => null)
+                            const results = sr?.data?.result || sr?.data?.data || []
+                            dlUrl = results[0]?.url || ('https://youtu.be/' + (results[0]?.id || ''))
+                        }
+                        const { downloadAudio, downloadVideo } = require('../Library/actions/music')
+                        const dl = isAudio ? await downloadAudio(dlUrl) : await downloadVideo(dlUrl)
+                        if (dl.success && (dl.url || dl.audioUrl || dl.videoUrl)) {
+                            const fileUrl = dl.url || dl.audioUrl || dl.videoUrl
+                            const title = dl.title || q || 'Download'
+                            if (dl.thumbnail) await conn.sendMessage(chat, { image: { url: dl.thumbnail }, caption: (isAudio ? '🎵 ' : '🎬 ') + title }).catch(() => {})
+                            await conn.sendMessage(chat, isAudio ?
+                                { audio: { url: fileUrl }, mimetype: 'audio/mpeg', fileName: title + '.mp3' } :
+                                { video: { url: fileUrl }, caption: title }, { quoted: m })
+                            await react('✅')
+                        } else { await reply('❌ Download failed. Try: *.ytmp3 ' + (q || url) + '*') }
+                    } catch(e) { await reply('❌ YT error: ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: TIKTOK DOWNLOAD ═════════════════════════════════════
+                if (intent === 'tiktok' || intent === 'tiktok2') {
+                    const urlM = text.match(/(https?:\/\/(?:www\.)?(?:vm\.)?tiktok\.com\/[^\s]+)/i)
+                    const url  = urlM ? urlM[1] : null
+                    if (!url) { await reply('❓ Provide a TikTok URL. E.g: *agent download tiktok https://vm.tiktok.com/xxx*'); return }
+                    try {
+                        await react('🎬')
+                        await reply('⏳ Downloading TikTok video...')
+                        const axios = require('axios')
+                        const r = await axios.get('https://api.giftedtech.co.ke/api/download/tiktok?apikey=gifted&url=' + encodeURIComponent(url), { timeout: 30000 })
+                        const v = r.data?.result || r.data
+                        if (v?.video || v?.videoUrl || v?.nowm) {
+                            await conn.sendMessage(chat, { video: { url: v.video || v.videoUrl || v.nowm }, caption: v.title || '🎬 TikTok' }, { quoted: m })
+                            await react('✅')
+                        } else { await reply('❌ Could not download TikTok. Try: *.tiktok ' + url + '*') }
+                    } catch(e) { await reply('❌ TikTok error: ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: STICKER TO IMAGE ════════════════════════════════════
+                if (intent === 'sticker_to_img') {
+                    const quotedSticker = m.quoted?.message?.stickerMessage ? m.quoted : null
+                    if (!quotedSticker) { await reply('❓ Quote a sticker and say: *Bera convert sticker to image*'); return }
+                    try {
+                        await react('🖼️')
+                        const buf = await conn.downloadMediaMessage(quotedSticker)
+                        await conn.sendMessage(chat, { image: buf, caption: '🖼️ Converted from sticker' }, { quoted: m })
+                        await react('✅')
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: GITHUB USER INFO ════════════════════════════════════
+                if (intent === 'github_user') {
+                    const uM = text.match(/(?:github|ghub)\s+(?:user|profile|account|info)?\s*@?([\w-]+)/i)
+                    const u  = uM ? uM[1] : null
+                    if (!u) { await reply('❓ Usage: *Bera github user torvalds*'); return }
+                    try {
+                        await react('🐙')
+                        const axios = require('axios')
+                        const r = await axios.get('https://api.github.com/users/' + u, { headers: { 'User-Agent': 'BeraBot' }, timeout: 8000 })
+                        const d = r.data
+                        await reply(
+                            '╭══〘 *🐙 GITHUB: @' + d.login + '* 〙═⊷\n' +
+                            '┃ 👤 Name: *' + (d.name || d.login) + '*\n' +
+                            '┃ 📝 Bio: ' + (d.bio || '—') + '\n' +
+                            '┃ 📦 Repos: *' + d.public_repos + '*\n' +
+                            '┃ 👥 Followers: *' + d.followers + '*\n' +
+                            '┃ 📍 Location: ' + (d.location || '—') + '\n' +
+                            '┃ 🔗 github.com/' + d.login + '\n' +
+                            '╰══════════════════⊷'
+                        )
+                        await react('✅')
+                    } catch(e) { await reply('❌ GitHub user not found: *' + u + '*') }
+                    return
+                }
+
+                // ══ AGENT: PM2 MANAGER ═════════════════════════════════════════
+                if (intent === 'pm2_list') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    try {
+                        await react('📋')
+                        const { exec } = require('child_process')
+                        const out = await new Promise(res => exec('pm2 list --no-color 2>&1', { timeout: 10000 }, (e, o) => res(o || e?.message || 'no pm2')))
+                        await reply('*📋 PM2 PROCESSES*\n' + out.slice(0, 2500))
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+                if (intent === 'pm2_restart') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    const nameM = text.match(/restart\s+(?:pm2\s+)?(?:process\s+)?([\w-]+)/i)
+                    const proc  = nameM ? nameM[1] : 'all'
+                    try {
+                        await react('🔄')
+                        const { exec } = require('child_process')
+                        const out = await new Promise(res => exec('pm2 restart ' + proc + ' 2>&1', { timeout: 15000 }, (e, o) => res(o || e?.message || 'done')))
+                        await reply('✅ *PM2 Restarted:* ' + proc + '\n' + out.slice(0, 500))
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+                if (intent === 'pm2_logs') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    const nameM  = text.match(/logs?\s+(?:of\s+|for\s+)?(?:pm2\s+)?([\w-]+)/i)
+                    const proc   = nameM ? nameM[1] : '0'
+                    const linesM = text.match(/(\d+)\s+lines?/i)
+                    const lines  = linesM ? linesM[1] : '30'
+                    try {
+                        await react('📄')
+                        const { exec } = require('child_process')
+                        const out = await new Promise(res => exec('pm2 logs ' + proc + ' --lines ' + lines + ' --nostream 2>&1', { timeout: 12000 }, (e, o) => res(o || e?.message || 'no logs')))
+                        await reply('*📄 PM2 LOGS: ' + proc + '*\n' + out.slice(-2500))
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+                if (intent === 'pm2_stop') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    const nameM = text.match(/stop\s+(?:pm2\s+)?(?:process\s+)?([\w-]+)/i)
+                    const proc  = nameM ? nameM[1] : null
+                    if (!proc) { await reply('❓ Usage: *Bera pm2 stop bera-ai*'); return }
+                    try {
+                        await react('⏹️')
+                        const { exec } = require('child_process')
+                        const out = await new Promise(res => exec('pm2 stop ' + proc + ' 2>&1', { timeout: 10000 }, (e, o) => res(o || e?.message || 'done')))
+                        await reply('⏹️ *PM2 Stopped:* ' + proc + '\n' + out.slice(0, 500))
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: SYSTEM INFO ═════════════════════════════════════════
+                if (intent === 'sys_info') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    try {
+                        await react('🖥️')
+                        const os = require('os')
+                        const { exec } = require('child_process')
+                        const disk = await new Promise(res => exec('df -h / 2>&1', { timeout: 5000 }, (e, o) => res(o || '?'))).catch(() => '?')
+                        const cpus = os.cpus()
+                        const upSec = os.uptime()
+                        const upH = Math.floor(upSec / 3600), upM = Math.floor((upSec % 3600) / 60)
+                        await reply(
+                            '╭══〘 *🖥️ SYSTEM INFO* 〙═⊷\n' +
+                            '┃ 💻 OS: *' + os.type() + ' ' + os.release() + '*\n' +
+                            '┃ 🔲 CPU: *' + cpus[0].model.trim().slice(0, 40) + '*\n' +
+                            '┃ 🔢 Cores: *' + cpus.length + '*\n' +
+                            '┃ 🧠 RAM: *' + (os.freemem() / 1024 / 1024).toFixed(0) + 'MB free / ' + (os.totalmem() / 1024 / 1024).toFixed(0) + 'MB total*\n' +
+                            '┃ ⏱️ Uptime: *' + upH + 'h ' + upM + 'm*\n' +
+                            '┃ 💾 Disk:\n┃ ' + disk.split('\n').slice(0, 3).join('\n┃ ') + '\n' +
+                            '╰══════════════════⊷'
+                        )
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: NPM INSTALL ═════════════════════════════════════════
+                if (intent === 'npm_install') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    const pkgM = text.match(/(?:install|npm\s+install|add\s+package)\s+([\w@/.\-]+(?:\s+[\w@/.\-]+)*)/i)
+                    const pkg  = pkgM ? pkgM[1].trim() : null
+                    if (!pkg) { await reply('❓ Usage: *Bera install express*'); return }
+                    try {
+                        await react('📦')
+                        await reply('📦 Installing *' + pkg + '*...')
+                        const { exec } = require('child_process')
+                        const out = await new Promise(res => exec('npm install ' + pkg + ' 2>&1', { timeout: 60000, cwd: process.cwd() }, (e, o, err) => res((o || '') + (err || ''))))
+                        await reply('*📦 NPM INSTALL*\n' + out.slice(0, 2000))
+                        await react('✅')
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: GIT CLONE ══════════════════════════════════════════
+                if (intent === 'git_clone') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    const urlM = text.match(/(https?:\/\/github\.com\/[\w.\-]+\/[\w.\-]+)/i) || text.match(/clone\s+([\w.-]+\/[\w.-]+)/i)
+                    const url  = urlM ? urlM[1] : null
+                    if (!url) { await reply('❓ Usage: *Bera clone https://github.com/user/repo*'); return }
+                    try {
+                        await react('📥')
+                        await reply('📥 Cloning *' + url + '*...')
+                        const { exec } = require('child_process')
+                        const out = await new Promise(res => exec('git clone ' + url + ' workspace/' + url.split('/').pop() + ' 2>&1', { timeout: 60000, cwd: process.cwd() }, (e, o) => res(o || e?.message || 'done')))
+                        await reply('*📥 GIT CLONE*\n' + out.slice(0, 2000))
+                        await react('✅')
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: FILE READ ══════════════════════════════════════════
+                if (intent === 'read_file') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    const pathM = text.match(/(?:read|cat|view|open|show|print)\s+(?:the\s+)?(?:file\s+)?([\w./\-]+\.[\w]+)/i)
+                    const filePath = pathM ? pathM[1] : null
+                    if (!filePath) { await reply('❓ Usage: *Bera read file package.json*'); return }
+                    try {
+                        await react('📄')
+                        const fsMod = require('fs')
+                        const safe = filePath.replace(/\.\./g, '')
+                        const content = fsMod.readFileSync(safe, 'utf8')
+                        await reply('*📄 FILE: ' + safe + '*\n' + content.slice(0, 3000))
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: CALCULATOR ══════════════════════════════════════════
+                if (intent === 'calculate') {
+                    const exprM = text.match(/(?:calculate|compute|math|what\s+is)\s*(.+)/i) || [null, text]
+                    const expr = (exprM[1] || text).replace(/^(bera|agent)\s+/i, '').replace(/[^0-9+\-*/.()%^ ]/g, ' ').trim()
+                    try {
+                        await react('🔢')
+                        const result = Function('"use strict"; return (' + expr + ')')()
+                        await reply('╭══〘 *🔢 CALCULATOR* 〙═⊷\n┃ ' + expr + '\n┃ = *' + result + '*\n╰══════════════════⊷')
+                    } catch(e) { await reply('❌ Could not calculate: *' + expr + '*') }
+                    return
+                }
+
+                // ══ AGENT: FUN ═════════════════════════════════════════════════
+                if (intent === 'fun_quote') {
+                    try {
+                        await react('💬')
+                        const axios = require('axios')
+                        const r = await axios.get('https://api.quotable.io/random', { timeout: 8000 }).catch(() => null)
+                        if (r?.data?.content) {
+                            await reply('💬 *"' + r.data.content + '"*\n\n— _' + r.data.author + '_')
+                        } else {
+                            await reply('💬 *"The best time to plant a tree was 20 years ago. The second best time is now."*\n\n— _Chinese Proverb_')
+                        }
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+                if (intent === 'fun_coin') {
+                    await react('🪙')
+                    await reply('╭══〘 *🪙 COIN FLIP* 〙═⊷\n┃ Result: *' + (Math.random() < 0.5 ? 'HEADS 🪙' : 'TAILS 🪙') + '*\n╰══════════════════⊷')
+                    return
+                }
+                if (intent === 'fun_dice') {
+                    await react('🎲')
+                    const roll = Math.floor(Math.random() * 6) + 1
+                    const faces = ['', '⚀', '⚁', '⚂', '⚃', '⚄', '⚅']
+                    await reply('╭══〘 *🎲 DICE ROLL* 〙═⊷\n┃ Result: *' + roll + '* ' + faces[roll] + '\n╰══════════════════⊷')
+                    return
+                }
 
                 // ══ GROUP: LINK ═══════════════════════════════════════════════
                 if (intent === 'group_link' && m.isGroup) {
