@@ -1,6 +1,7 @@
 const detectIntent = (text) => {
     if (!text) return 'chat'
-    const t = text.toLowerCase().trim()
+    // Strip trigger prefixes so patterns match the real instruction
+    const t = text.toLowerCase().trim().replace(/^(?:bera|agent)[,:\s]+/, '').trim()
 
     // ── Menu / Help ─────────────────────────────────────────────────────────
     if (/\b(open|show|see|view|get|give|display)\b.{0,15}\b(menu|commands?|help|list)\b/.test(t) ||
@@ -13,9 +14,15 @@ const detectIntent = (text) => {
         /\b(how many|weekly|monthly)\b.{0,30}\b(downloads?|installs?)\b.{0,30}\b(get|does|has)\b/.test(t) ||
         /\bnpm\b.{0,20}\b(package stats?|package info)\b/.test(t)) return 'npm_stats'
 
+    // ── User info (any chat) — must come BEFORE group_lookup ──────────────────
+    if (/\b(?:get|show|find|fetch|display|lookup)\s+(?:info|information|details?|profile)\s+(?:on|about|for|of)\s+@?\w+/i.test(t) ||
+        /\bget\s+info\s+(?:on|about|for)\s+@?\w+/i.test(t) ||
+        /\b(?:user|contact|member)\s+(?:info|information|profile|details?)\s+@?\w+/i.test(t) ||
+        /\bwho\s+is\s+@\w+/i.test(t)) return 'user_info'
+
     // ── Group member lookup ───────────────────────────────────────────────────
-    if (/\bwho\s+is\b.{0,30}(@\d+|@\w+)/.test(t) ||
-        /\b(info|details?)\b.{0,15}(on|about|for)\b.{0,20}(@\d+|@\w+)/.test(t) ||
+    if (/\bwho\s+is\b.{0,30}@\d{6,}/.test(t) ||
+        /\b(info|details?)\b.{0,15}(on|about|for)\b.{0,20}@\d{6,}/.test(t) ||
         /(@\d{10,})\b.{0,20}\b(who|name|info|admin|phone)\b/.test(t)) return 'group_lookup'
 
     // ── Group analyzer ───────────────────────────────────────────────────────
@@ -167,7 +174,7 @@ const detectIntent = (text) => {
         /\b(what('s| is) (in|wrong with))\b.{0,15}\b(log|error log|crash)\b/.test(t)) return 'log_analyze'
 
     // ── Schedule message ─────────────────────────────────────────────────────
-    if (/\b(schedule|send|remind|remind me|set reminder|remind (me|them)|send at|send in)\b.{0,30}\b(message|msg|text|reminder)\b/.test(t) ||
+    if ((/\b(schedule|send at|send in|remind|set reminder|remind (me|them))\b.{0,30}\b(message|msg|text|reminder)\b/.test(t) && !/\bstatus\b/.test(t)) ||
         /\b(in \d+ (minutes?|hours?|seconds?))\b.{0,20}\b(send|message|remind|notify)\b/.test(t)) return 'schedule_msg'
 
     // ── Broadcast ────────────────────────────────────────────────────────────
@@ -255,7 +262,7 @@ const detectIntent = (text) => {
         /^(pwd|cd |mkdir|rm |echo |npm |node |git |pip |python |chmod |touch |mv |cp |pm2 |docker |ls |cat |grep |kill |ps |top |df |du |curl |wget )/.test(t)) return 'shell'
 
     // ── Agent ────────────────────────────────────────────────────────────────
-    if (/\b(agent|automate|do it all|handle everything|take care of|multi.?step|plan and execute)\b/.test(t)) return 'agent'
+    if (/\b(automate|do it all|handle everything|take care of|multi.?step|plan and execute)\b/.test(t)) return 'agent'
 
     // ── Web Search ───────────────────────────────────────────────────────────
     if (/\b(search|look up|find|google|what is|who is|latest|news|current|today)\b/.test(t) &&
@@ -430,8 +437,7 @@ const detectIntent = (text) => {
     if (/\b(?:unblock)\s+@/i.test(t)) return 'admin_unblock'
     if (/\b(?:get|fetch|show)\s+(?:profile\s+)?(?:pic|photo|picture|pp)\s+(?:of|for)?\s*@/i.test(t)) return 'admin_getpp'
     if (/\b(?:set|switch|change|put|make)\s+(?:bots?\s+|bera\s+|the\s+|my\s+)?mode\s+(?:to\s+|as\s+)?(?:public|private)/i.test(t) ||
-        /\b(?:set|switch|change|put|make)\s+(?:bots?|bera)\s+(?:to\s+)?(?:mode\s+)?(?:public|private)/i.test(t) ||
-        /\b(?:public|private)\s+mode\b/i.test(t)) return 'admin_mode'
+        /\b(?:set|switch|change|put|make)\s+(?:bots?|bera)\s+(?:to\s+)?(?:mode\s+)?(?:public|private)/i.test(t)) return 'admin_mode'
     if (/\b(?:enable|disable|turn\s+(?:on|off))\s+auto\s*(?:typing|type)/i.test(t)) return 'admin_autotyping'
     if (/\b(?:add|set)\s+(?:a\s+)?sudo\s+(?:user|@)/i.test(t)) return 'admin_sudo'
     if (/\b(?:set|add)\s+reminder\b/i.test(t) || /\bremind\s+me\b/i.test(t)) return 'admin_remind'
@@ -680,13 +686,14 @@ const detectIntent = (text) => {
         /\bwho\s+is\s+@?\w+/i.test(t)) return 'user_info'
     if (/\b(?:send|forward|dm|pm)\s+(?:this|it|the\s+(?:image|video|message|photo|file))\s+(?:to\s+)?(?:my\s+)?(?:dm|private|inbox|chat)/i.test(t) ||
         /\b(?:forward|send)\s+(?:to\s+)?my\s+(?:dm|private|inbox)\b/i.test(t)) return 'send_dm'
-    if (/\b(?:set|switch|go|put|turn)\s+(?:(?:your|the|bot)\s+)?mode\s+to\s+private\b/i.test(t) ||
-        /\b(?:private\s+mode|limit\s+access|only\s+(?:i|owner)\s+can\s+use|restrict\s+(?:bot|access)|lock\s+(?:bot|down))\b/i.test(t)) return 'private_mode'
-    if (/\b(?:set|switch|go|put|turn)\s+(?:(?:your|the|bot)\s+)?mode\s+to\s+public\b/i.test(t) ||
-        /\b(?:public\s+mode|allow\s+everyone|open\s+(?:bot|access)|unlock\s+(?:bot|access))\b/i.test(t)) return 'public_mode'
-    if (/\b(?:post|send|upload|put|share|update)\s+(?:this\s+)?(?:image|video|text|message\s+)?(?:to|on|in)?\s+(?:my\s+)?(?:groups?\s+)?(?:status|story)\b/i.test(t) ||
-        /\b(?:put|add)\s+(?:this\s+)?(?:image|video|text)?\s+(?:on|to)\s+(?:my\s+)?(?:status|story)\b/i.test(t) ||
-        /\b(?:update|post)\s+(?:my\s+)?(?:whatsapp\s+)?(?:status|story)\b/i.test(t)) return 'post_status'
+    if (/\b(?:set|switch|go|put|turn)\s+(?:(?:your|the|bot)\s+)?(?:mode\s+to\s+private|to\s+private(?:\s+mode)?)\b/i.test(t) ||
+        /\b(?:private\s+mode(?:\s+on)?|limit\s+access|only\s+(?:i|owner)\s+can\s+use|restrict\s+(?:bot|access)|lock\s+(?:bot|down))\b/i.test(t) ||
+        /\bturn\s+on\s+private\s+mode\b/i.test(t)) return 'private_mode'
+    if (/\b(?:set|switch|go|put|turn)\s+(?:(?:your|the|bot)\s+)?(?:mode\s+to\s+public|to\s+public(?:\s+mode)?)\b/i.test(t) ||
+        /\b(?:public\s+mode(?:\s+on)?|allow\s+everyone|open\s+(?:bot|access)|unlock\s+(?:bot|access))\b/i.test(t) ||
+        /\bturn\s+on\s+public\s+mode\b/i.test(t)) return 'public_mode'
+    if (/\b(?:post|send|upload|put|share|update)\b.{0,30}\b(?:my\s+)?(?:groups?\s+)?(?:whatsapp\s+)?(?:status|story)\b/i.test(t) &&
+        !/\b(?:bot|server|system|auto|view|like|react)\s+status\b/i.test(t)) return 'post_status'
     return 'chat'
 }
 
