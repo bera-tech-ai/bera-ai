@@ -6,9 +6,16 @@
 const axios = require('axios')
 const config = require('../Config')
 const { searchYoutube, downloadAudio, downloadVideo, searchAndDownloadVideo } = require('../Library/actions/music')
+const { sendAudioMessage } = require('../Library/actions/whatsapp-media')
+const xcasper = require('../Library/actions/xcasper')
 
-const APISKEITH = 'https://apiskeith.top'
-const GIFTED_API = 'https://api.giftedtech.co.ke'
+const APISKEITH = ''
+const GIFTED_API = ''
+const LEGACY_DISABLED = new Set([
+    'tiktok', 'tt', 'ig', 'instagram', 'insta', 'twitter', 'tw', 'fb', 'facebook',
+    'spotify', 'gdrive', 'googledrive', 'mediafire', 'mf', 'apk', 'yts', 'ytsearch',
+    'lyrics', 'lyric', 'google', 'gsearch', 'shazam'
+])
 
 const react = (conn, m, emoji) =>
     conn.sendMessage(m.chat, { react: { text: emoji, key: m.key } }).catch(() => {})
@@ -28,6 +35,10 @@ const tryUrl = (v) => {
 // MEDIA CONVERTERS
 // ─────────────────────────────────────────────
 const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isOwner }) => {
+
+    if (LEGACY_DISABLED.has(command)) {
+        return reply('❌ This feature is temporarily disabled because no verified Xcasper endpoint is available for it.')
+    }
 
     const quoted = m.quoted
 
@@ -64,11 +75,13 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
         try {
             const buf = await conn.downloadMediaMessage({ key: target.key, message: target.message })
             if (!buf) throw new Error('Could not download media')
-            await conn.sendMessage(chat, {
+            const sentPtt = await conn.sendMessage(chat, {
                 audio: buf,
                 mimetype: 'audio/ogg; codecs=opus',
                 ptt: true
             }, { quoted: m })
+            // Register the bot-sent voice note so auto-listen never transcribes it back (self-bot loop guard).
+            require('../Library/actions/voice-listen').markBotSentVoice(sentPtt?.key?.id)
             await react(conn, m, '✅')
         } catch (e) {
             await react(conn, m, '❌')
@@ -267,7 +280,7 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
                 // Search on YT as fallback since Spotify doesn't allow direct search without auth
                 const dl = await (require('../Library/actions/music').searchAndDownload)(text)
                 if (!dl.success) throw new Error(dl.error)
-                audioUrl = dl.audioUrl
+                audioUrl = dl.audioUrl || dl.audioBuffer
                 title = dl.title
                 thumb = dl.thumbnail
             }
@@ -275,7 +288,7 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
             if (thumb) {
                 await conn.sendMessage(chat, { image: { url: thumb }, caption: `🎧 *${title}*` }, { quoted: m })
             }
-            await conn.sendMessage(chat, { audio: { url: audioUrl }, mimetype: 'audio/mpeg', fileName: `${title}.mp3` }, { quoted: m })
+            await sendAudioMessage(conn, chat, audioUrl, { mimetype: 'audio/mpeg', fileName: `${title}.mp3`, quoted: m })
             await react(conn, m, '✅')
         } catch (e) {
             await react(conn, m, '❌')
@@ -441,10 +454,10 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
         if (!text || !text.startsWith('http')) return reply(`🖥️ Usage: ${prefix}ssweb <url>\nExample: ${prefix}ssweb https://google.com`)
         await react(conn, m, '📷')
         try {
-            const ssUrl = `https://api.screenshotone.com/take?url=${encodeURIComponent(text)}&format=jpg&block_ads=true&block_cookie_banners=true`
-            // Fallback API
-            const alt = `https://image.thum.io/get/width/1280/${encodeURIComponent(text)}`
-            await conn.sendMessage(chat, { image: { url: alt }, caption: `🖥️ Screenshot: ${text}` }, { quoted: m })
+            const result = await xcasper.screenshot(text, { device: 'desktop', format: 'png', delay: 500 })
+            const imageUrl = result?.url || result?.data?.image_url
+            if (!imageUrl) throw new Error('Xcasper returned no screenshot URL')
+            await conn.sendMessage(chat, { image: { url: imageUrl }, caption: `🖥️ Screenshot: ${text}` }, { quoted: m })
             await react(conn, m, '✅')
         } catch (e) {
             await react(conn, m, '❌')

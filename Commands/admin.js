@@ -2,8 +2,56 @@ const fs = require('fs')
 const path = require('path')
 const archiver = require('archiver')
 const os = require('os')
+const { getToggle, setToggle } = require('../Library/lib/bot-settings')
 
-const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isOwner, args }) => {
+const handle = async (m, { conn, text, reply, react, prefix, command, sender, chat, isOwner, args }) => {
+
+    if (command === 'dbstatus') {
+        if (!isOwner) return reply('⛔ Owner only.')
+        if (m?.isGroup || String(chat || m?.chat || '').endsWith('@g.us')) {
+            return reply('🔒 Use .dbstatus in a private chat; it shows database and session health.')
+        }
+
+        const db = global.db
+        const sessionStatus = db?.data?.sessions?.whatsapp?.status || 'unknown'
+        if (!db?.ready) return reply('🗄 *DATABASE STATUS*\nDatabase: not initialized. Check the startup logs.')
+
+        if (db.provider !== 'postgresql' || !db.pool?.query) {
+            return reply([
+                '🗄 *DATABASE STATUS*',
+                'Provider: JSON fallback (PostgreSQL is not active)',
+                `WhatsApp session status: ${sessionStatus}`,
+                'WhatsApp authentication: file-backed; not stored in PostgreSQL.'
+            ].join('\n'))
+        }
+
+        try {
+            await db.pool.query('SELECT 1 AS ok')
+            const stateResult = await db.pool.query(
+                'SELECT 1 FROM berahost.bera_state WHERE tenant_id = $1', [db.tenantId]
+            ).catch(() => null)
+            const sessionRow = stateResult?.rows?.[0] || null
+            const credsFile = path.resolve(process.env.BERA_SESSION_DIR || './session', 'creds.json')
+            const credsSaved = fs.existsSync(credsFile)
+
+            return reply([
+                '🗄 *DATABASE STATUS*',
+                'Provider: PostgreSQL',
+                'Connection ping: ✅ OK',
+                `Bera state row: ${sessionRow ? '✅ present' : '⚠️ missing'}`,
+                `WhatsApp session: ${sessionStatus}`,
+                `WhatsApp auth: plain files (${credsSaved ? 'creds.json present' : 'not paired yet'}), never in database`
+            ].join('\n'))
+        } catch {
+            return reply([
+                '🗄 *DATABASE STATUS*',
+                'Provider: PostgreSQL is configured',
+                'Connection ping: ❌ FAILED',
+                `WhatsApp session status in memory: ${sessionStatus}`,
+                'Details were omitted; check the server logs for the database error.'
+            ].join('\n'))
+        }
+    }
 
     if (command === 'broadcast') {
         if (!isOwner) return reply(`⛔ Owner only.`)
@@ -34,7 +82,23 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
                 out.on('close', resolve)
                 archive.on('error', reject)
                 archive.pipe(out)
-                archive.file('./Database/db.json', { name: 'db.json' })
+                // Sanitised db.json: other users' linked credentials
+                // (userSecrets) are stripped and secret-looking settings
+                // masked — a backup must never ship everyone's tokens.
+                try {
+                    const cleanDb = JSON.parse(fs.readFileSync('./Database/db.json', 'utf8'))
+                    delete cleanDb.userSecrets
+                    if (cleanDb.settings) {
+                        for (const k of Object.keys(cleanDb.settings)) {
+                            if (/token|key|secret|password/i.test(k) && typeof cleanDb.settings[k] === 'string' && cleanDb.settings[k]) {
+                                cleanDb.settings[k] = '••••' + cleanDb.settings[k].slice(-2)
+                            }
+                        }
+                    }
+                    archive.append(JSON.stringify(cleanDb, null, 2), { name: 'db.json' })
+                } catch {
+                    archive.append('db.json could not be sanitised and was excluded from this backup.', { name: 'db.json.excluded.txt' })
+                }
                 if (fs.existsSync('./session/creds.json')) {
                     archive.file('./session/creds.json', { name: 'session/creds.json' })
                 }
@@ -46,7 +110,7 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
                 document: buffer,
                 mimetype: 'application/zip',
                 fileName: `nick_backup_${new Date().toISOString().slice(0, 10)}.zip`,
-                caption: `✅ Backup ready — contains db.json and session credentials.`
+                caption: `✅ Backup ready — contains db.json (user-linked tokens stripped, secrets masked) and session credentials.`
             }, { quoted: m })
         } catch (e) {
             return reply(`❌ Backup failed: ${e.message}`)
@@ -221,7 +285,7 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
                 `Example: just type *play Burna Boy* instead of *${prefix}play Burna Boy*`
             )
         }
-        global.db.data.settings.noPrefix = toggle === 'on'
+        setToggle(global.db.data, 'noPrefix', toggle === 'on')
         await global.db.write()
         if (toggle === 'on') {
             return reply(
@@ -236,20 +300,29 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
         return reply(`✅ *No-prefix mode OFF*\nPrefix *${prefix}* is required again.`)
     }
 
-    if (command === 'autostatusview' || command === 'statusview') {
+    if (command === 'autostatusview' || command === 'statusview' || command === 'autoreadstatus') {
         if (!isOwner) return reply(`⛔ Owner only.`)
         const toggle = args[0]?.toLowerCase()
         if (!toggle || !['on', 'off'].includes(toggle)) return reply(`❌ Usage: ${prefix}autostatusview on/off`)
-        global.db.data.settings.autoStatusView = toggle === 'on'
+        setToggle(global.db.data, 'autoStatusView', toggle === 'on')
         await global.db.write()
-        return reply(`👁️ Auto status view *${toggle.toUpperCase()}*.\nNick will ${toggle === 'on' ? 'automatically view' : 'no longer view'} all WhatsApp statuses.`)
+        return reply(`👁️ Auto status view *${toggle.toUpperCase()}*.\nBera AI will ${toggle === 'on' ? 'automatically view' : 'no longer view'} all WhatsApp statuses.`)
+    }
+
+    if (command === 'autostatuslike' || command === 'statuslike' || command === 'autolikestatus') {
+        if (!isOwner) return reply(`⛔ Owner only.`)
+        const toggle = args[0]?.toLowerCase()
+        if (!toggle || !['on', 'off'].includes(toggle)) return reply(`❌ Usage: ${prefix}autostatuslike on/off`)
+        setToggle(global.db.data, 'autoStatusLike', toggle === 'on')
+        await global.db.write()
+        return reply(`❤️ Auto status like *${toggle.toUpperCase()}*.\nBera AI will ${toggle === 'on' ? 'automatically react to' : 'no longer react to'} all WhatsApp statuses.`)
     }
 
     if (command === 'autotyping') {
         if (!isOwner) return reply(`⛔ Owner only.`)
         const toggle = args[0]?.toLowerCase()
         if (!toggle || !['on', 'off'].includes(toggle)) return reply(`❌ Usage: ${prefix}autotyping on/off`)
-        global.db.data.settings.autoTyping = toggle === 'on'
+        setToggle(global.db.data, 'autoTyping', toggle === 'on')
         await global.db.write()
         return reply(`⌨️ Auto typing indicator *${toggle.toUpperCase()}*.\nNick will ${toggle === 'on' ? 'show typing...' : 'no longer show typing...'} while processing commands.`)
     }
@@ -258,7 +331,7 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
         if (!isOwner) return reply(`⛔ Owner only.`)
         const toggle = args[0]?.toLowerCase()
         if (!toggle || !['on', 'off'].includes(toggle)) return reply(`❌ Usage: ${prefix}autobio on/off`)
-        global.db.data.settings.autobio = toggle === 'on'
+        setToggle(global.db.data, 'autobio', toggle === 'on')
         await global.db.write()
         const bios = global.db.data.settings.bios || []
         if (toggle === 'on' && !bios.length) return reply(`⚠️ Auto-bio turned ON but no bios set.\n\nAdd bios with:\n${prefix}addbio <text>\n\nVariables: {time} {date} {users} {commands} {botname}`)
@@ -298,7 +371,7 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
     if (command === 'listbios') {
         if (!isOwner) return reply(`⛔ Owner only.`)
         const bios = global.db.data.settings?.bios || []
-        const autoOn = global.db.data.settings?.autobio
+        const autoOn = getToggle(global.db?.data || {}, 'autobio')
         if (!bios.length) return reply(`📭 No bios set. Add with ${prefix}addbio <text>`)
         const list = bios.map((b, i) => `${i + 1}. _"${b}"_`).join('\n')
         return reply(`📝 *Auto-Bio List* (${autoOn ? '🟢 ON' : '🔴 OFF'}):\n\n${list}\n\nRotates every hour.`)
@@ -373,7 +446,7 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
         if (!isOwner) return reply('⛔ Owner only.')
         const modeInput = text?.trim().toLowerCase()
         if (!modeInput || !['public','private'].includes(modeInput)) {
-            const current = global.db?.data?.settings?.mode || 'public'
+            const current = getToggle(global.db?.data || {}, 'publicMode') ? 'public' : 'private'
             return reply(
                 `╭══〘 *⚙️ BOT MODE* 〙═⊷\n` +
                 `┃❍ Current: *${current.toUpperCase()}*\n` +
@@ -386,7 +459,7 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
             )
         }
         if (!global.db.data.settings) global.db.data.settings = {}
-        global.db.data.settings.mode = modeInput
+        setToggle(global.db.data, 'publicMode', modeInput === 'public')
         await global.db.write()
         const icon = modeInput === 'public' ? '🌐' : '🔒'
         return reply(
@@ -396,6 +469,74 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
             `\n╰══════════════════⊷`
         )
     }
+    // ── GENERIC SETTINGS ────────────────────────────────────────────────
+    // .setprefix / .setsetting / .getsetting / .resetsetting — these were
+    // advertised in the settings menu but never implemented natively (the
+    // imported xadon copy writes to its own data.xadon store, which the
+    // connection layer never reads). All four write global.db.data.settings
+    // and await global.db.write(), so values land in the Postgres snapshot
+    // and survive restarts (prefix included — it is read back from
+    // settings.prefix on boot).
+    const _coerceSetting = raw => {
+        const v = String(raw ?? '').trim()
+        if (/^(on|true)$/i.test(v)) return true
+        if (/^(off|false)$/i.test(v)) return false
+        if (/^-?\d+$/.test(v)) return parseInt(v, 10)
+        if (/^-?\d*\.\d+$/.test(v)) return parseFloat(v)
+        return v
+    }
+    const _formatSetting = (key, value) => {
+        if (/token|key|secret|password|passwd|credential/i.test(key)) {
+            return '••••' + String(value ?? '').slice(-2)
+        }
+        return typeof value === 'object' ? JSON.stringify(value) : String(value)
+    }
+    const _blockedSettingKey = key => ['__proto__', 'constructor', 'prototype'].includes(key)
+
+    if (command === 'setprefix') {
+        if (!isOwner) return reply('⛔ Owner only.')
+        const newPrefix = (args[0] || '').trim()
+        if (!newPrefix || newPrefix.length > 3 || /\s/.test(newPrefix)) {
+            return reply(`❌ Usage: ${prefix}setprefix <char>\nExample: ${prefix}setprefix #  (1–3 chars, no spaces)`)
+        }
+        if (!global.db.data.settings) global.db.data.settings = {}
+        global.db.data.settings.prefix = newPrefix
+        await global.db.write()
+        return reply(`✅ Prefix changed to *${newPrefix}*\nTry: ${newPrefix}menu\n_Saved to the database — it will still be ${newPrefix} after a restart._`)
+    }
+
+    if (command === 'setsetting') {
+        if (!isOwner) return reply('⛔ Owner only.')
+        const key = (args[0] || '').trim()
+        const rawValue = args.slice(1).join(' ').trim()
+        if (!key || !rawValue) return reply(`❌ Usage: ${prefix}setsetting <key> <value>\nExample: ${prefix}setsetting autoread on`)
+        if (_blockedSettingKey(key)) return reply('❌ That key is reserved and cannot be set.')
+        if (!global.db.data.settings) global.db.data.settings = {}
+        const value = _coerceSetting(rawValue)
+        global.db.data.settings[key] = value
+        await global.db.write()
+        return reply(`✅ Setting *${key}* = *${_formatSetting(key, value)}*\n_Saved to the database._`)
+    }
+
+    if (command === 'getsetting') {
+        if (!isOwner) return reply('⛔ Owner only.')
+        const key = (args[0] || '').trim()
+        if (!key) return reply(`❌ Usage: ${prefix}getsetting <key>`)
+        const settings = global.db.data.settings || {}
+        if (!(key in settings)) return reply(`ℹ️ Setting *${key}* is not set.`)
+        return reply(`⚙️ *${key}* = *${_formatSetting(key, settings[key])}*`)
+    }
+
+    if (command === 'resetsetting') {
+        if (!isOwner) return reply('⛔ Owner only.')
+        const key = (args[0] || '').trim()
+        if (!key) return reply(`❌ Usage: ${prefix}resetsetting <key>`)
+        if (!global.db.data.settings || !(key in global.db.data.settings)) return reply(`ℹ️ Setting *${key}* is not set.`)
+        delete global.db.data.settings[key]
+        await global.db.write()
+        return reply(`✅ Setting *${key}* reset (removed).\n_Saved to the database._`)
+    }
+
     // ── SET GITHUB USERNAME ─────────────────────────────────────────────
     if (command === 'setgitusername') {
         if (!isOwner) return reply(`⛔ Owner only.`)
@@ -419,14 +560,30 @@ Generate at: https://github.com/settings/tokens`)
     }
 
     // ── SET BERAHOST API KEY ─────────────────────────────────────────────
-    if (command === 'setbhkey') {
-        if (!isOwner) return reply(`⛔ Owner only.`)
-        if (!text) return reply(`❌ Usage: ${prefix}setbhkey <your-berahost-api-key>
-Get yours at: https://berahost.com`)
+    // Bring-your-own: the owner's key is the bot-wide default; a non-owner
+    // may link their OWN key in a private chat — it is stored only against
+    // their own number (db.data.userSecrets) and used for their deploys.
+    if (command === 'setbhkey' || command === 'psetbhkey') {
+        if (!text) return reply(`❌ Usage: ${prefix}setbhkey <your-berahost-api-key>\nGet yours at: https://berahost.com`)
         if (!global.db.data.settings) global.db.data.settings = {}
-        global.db.data.settings.berahostApiKey = text.trim()
-        await global.db.write()
-        return reply(`✅ BeraHost API key saved!\nKey: bh_***${text.trim().slice(-4)}\nAll BeraHost commands will now use your key.`)
+        if (isOwner) {
+            global.db.data.settings.bhApiKey = text.trim()
+            await global.db.write()
+            return reply(`✅ BeraHost API key saved!\nKey: ***${text.trim().slice(-4)}\nAll BeraHost commands will now use your key.`)
+        }
+        if (m?.isGroup || String(chat || '').endsWith('@g.us')) return reply('🔒 For safety, set the BeraHost key in a private chat with the bot.')
+        if (!global.db.data.userSecrets) global.db.data.userSecrets = {}
+        const bare = String(sender || m?.sender || chat || '').split('@')[0].split(':')[0].replace(/[^0-9]/g, '')
+        const previousSecret = global.db.data.userSecrets[bare]
+        global.db.data.userSecrets[bare] = { ...(previousSecret || {}), berahostKey: text.trim() }
+        try {
+            await global.db.write()
+        } catch (error) {
+            if (previousSecret === undefined) delete global.db.data.userSecrets[bare]
+            else global.db.data.userSecrets[bare] = previousSecret
+            return reply('❌ I could not persist your BeraHost API key. Check database connectivity and try again.')
+        }
+        return reply('✅ Your BeraHost API key is saved — it is linked to *your* BeraHost account, and your deploys will run on your own account and plan.')
     }
 
     // ── VIEW MY CONFIG ───────────────────────────────────────────────────
@@ -436,9 +593,9 @@ Get yours at: https://berahost.com`)
         const ghTok  = global.db?.data?.settings?.githubToken
             ? `ghp_***${global.db.data.settings.githubToken.slice(-4)}`
             : 'Not set'
-        const bhKey  = global.db?.data?.settings?.berahostApiKey
-            ? `bh_***${global.db.data.settings.berahostApiKey.slice(-4)}`
-            : 'Not set (using default)'
+        const bhKey  = global.db?.data?.settings?.bhApiKey
+            ? `***${global.db.data.settings.bhApiKey.slice(-4)}`
+            : 'Not set — use .setbhkey'
         return reply(
             `╭══〘 *⚙️ MY CONFIG* 〙═⊷\n` +
             `┃❍ *GitHub User:* ${ghUser}\n` +
@@ -453,7 +610,7 @@ Get yours at: https://berahost.com`)
 
 
     // ── SHELL COMMAND EXECUTION (.$ or .bash) ───────────────────────────
-    if (['$', 'bash', 'shell', 'exec', 'run', 'terminal', 'cmd'].includes(command)) {
+    if (['$', 'bash', 'shell', 'sh', 'exec', 'run', 'terminal', 'cmd'].includes(command)) {
         if (!isOwner) return reply(`⛔ Owner only.`)
         if (!text) return reply(`❌ Usage: ${prefix}$ <command>\nExample: ${prefix}$ ls -la`)
         const { exec } = require('child_process')
@@ -473,7 +630,7 @@ Get yours at: https://berahost.com`)
     }
 
     // ── JS EVAL (.> or .eval) ────────────────────────────────────────────
-    if (['>', 'eval', 'js', 'jseval', 'evaljs'].includes(command)) {
+    if (['>', '#', 'eval', 'js', 'jseval', 'evaljs'].includes(command)) {
         if (!isOwner) return reply(`⛔ Owner only.`)
         if (!text) return reply(`❌ Usage: ${prefix}> <javascript expression>\nExample: ${prefix}> 2+2\nExample: ${prefix}> Object.keys(global.db.data).join(', ')`)
         await react('💻')
@@ -706,17 +863,298 @@ Get yours at: https://berahost.com`)
         }
     }
 
+    // ── VERCEL DEPLOY ─────────────────────────────────────────────────────────
+    if (command === 'vercel' || command === 'vdeploy' || command === 'deployvercl') {
+        if (!isOwner) return reply(`⛔ Owner only.`)
+        const vercelToken = global.db?.data?.settings?.vercelToken || process.env.VERCEL_TOKEN
+        if (!vercelToken) return reply(
+            `❌ Vercel token not set.\n\n` +
+            `Set it with: ${prefix}setvercel <your-token>\n` +
+            `Get token at: https://vercel.com/account/tokens`
+        )
+        if (!text) return reply(
+            `❌ Usage: ${prefix}vercel <github-repo-url> [project-name]\n\n` +
+            `Example: ${prefix}vercel https://github.com/bera-tech-ai/my-app\n\n` +
+            `Or: ${prefix}vercel https://github.com/bera-tech-ai/my-app my-project-name`
+        )
+        const parts = text.trim().split(/\s+/)
+        const repoUrl = parts[0]
+        const projectName = (parts[1] || repoUrl.split('/').pop().replace(/\.git$/, '')).toLowerCase().replace(/[^a-z0-9-]/g, '-')
+        if (!/^https?:\/\/github\.com\//i.test(repoUrl)) return reply(`❌ Provide a GitHub URL. Example: https://github.com/owner/repo`)
+
+        await react('🚀')
+        await reply(`🚀 Deploying *${projectName}* to Vercel...\n⏳ This takes 30-120 seconds.`)
+
+        try {
+            const ax = require('axios')
+            const headers = { Authorization: `Bearer ${vercelToken}`, 'Content-Type': 'application/json' }
+
+            // Extract owner and repo from URL
+            const match = repoUrl.match(/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?$/)
+            if (!match) return reply(`❌ Could not parse GitHub URL.`)
+            const [, ghOwner, ghRepo] = match
+
+            // Create or find the project
+            let projectId = null
+            try {
+                const projRes = await ax.post('https://api.vercel.com/v9/projects', {
+                    name: projectName,
+                    gitRepository: { type: 'github', repo: `${ghOwner}/${ghRepo}` }
+                }, { headers, timeout: 20000 })
+                projectId = projRes.data?.id
+            } catch (e) {
+                // Project may already exist
+                if (e.response?.status === 409) {
+                    const existing = await ax.get(`https://api.vercel.com/v9/projects/${projectName}`, { headers, timeout: 10000 })
+                    projectId = existing.data?.id
+                } else {
+                    throw new Error(e.response?.data?.error?.message || e.message)
+                }
+            }
+
+            if (!projectId) throw new Error('Could not create or find Vercel project.')
+
+            // Trigger a deployment
+            const depRes = await ax.post(`https://api.vercel.com/v13/deployments`, {
+                name: projectName,
+                gitSource: { type: 'github', repoId: null, ref: 'main', org: ghOwner, repo: ghRepo }
+            }, { headers, timeout: 30000 })
+
+            const dep = depRes.data
+            const depId  = dep?.id || dep?.uid
+            const depUrl = dep?.url ? `https://${dep.url}` : `https://${projectName}.vercel.app`
+
+            await react('✅')
+            return reply(
+                `╭══〘 *🚀 VERCEL DEPLOYED* 〙═⊷\n` +
+                `┃❍ *Project:* ${projectName}\n` +
+                `┃❍ *Status:* ${dep?.readyState || 'BUILDING'}\n` +
+                `┃❍ *URL:* ${depUrl}\n` +
+                `┃❍ *Repo:* ${ghOwner}/${ghRepo}\n` +
+                `┃\n` +
+                `┃ _Build takes 1-3 min. Check Vercel dashboard for progress._\n` +
+                `╰══════════════════⊷`
+            )
+        } catch (e) {
+            await react('❌')
+            return reply(`❌ *Vercel deploy failed:*\n${e.response?.data?.error?.message || e.message}`)
+        }
+    }
+
+    // ── SET VERCEL TOKEN ──────────────────────────────────────────────────────
+    if (command === 'setvercel' || command === 'verceltoken') {
+        if (!isOwner) return reply(`⛔ Owner only.`)
+        if (!text) return reply(
+            `❌ Usage: ${prefix}setvercel <your-vercel-token>\n\n` +
+            `Get your token at: https://vercel.com/account/tokens\n` +
+            `Then run: ${prefix}vercel <github-url> to deploy`
+        )
+        if (!global.db.data.settings) global.db.data.settings = {}
+        global.db.data.settings.vercelToken = text.trim()
+        await global.db.write()
+        return reply(`✅ Vercel token saved!\nToken: ***${text.trim().slice(-4)}\n\nNow deploy with: ${prefix}vercel <github-url>`)
+    }
+
+    // ── VERCEL PROJECT LIST ───────────────────────────────────────────────────
+    if (command === 'vercellist' || command === 'vprojects') {
+        if (!isOwner) return reply(`⛔ Owner only.`)
+        const vercelToken = global.db?.data?.settings?.vercelToken || process.env.VERCEL_TOKEN
+        if (!vercelToken) return reply(`❌ Set your Vercel token first: ${prefix}setvercel <token>`)
+        try {
+            const ax = require('axios')
+            const res = await ax.get('https://api.vercel.com/v9/projects', {
+                headers: { Authorization: `Bearer ${vercelToken}` },
+                timeout: 15000
+            })
+            const projects = res.data?.projects || []
+            if (!projects.length) return reply(`📭 No Vercel projects found.`)
+            const lines = projects.slice(0, 15).map((p, i) =>
+                `${i + 1}. *${p.name}* — ${p.latestDeployments?.[0]?.readyState || 'no deploys'}`
+            ).join('\n')
+            return reply(`╭══〘 *🚀 VERCEL PROJECTS* 〙═⊷\n┃\n${lines}\n╰══════════════════⊷`)
+        } catch (e) {
+            return reply(`❌ ${e.response?.data?.error?.message || e.message}`)
+        }
+    }
+
+    // ── SET SKY HOSTING API KEY ───────────────────────────────────────────────
+    if (command === 'setskykey' || command === 'skykey' || command === 'setskyapikey') {
+        if (!isOwner) return reply(`⛔ Owner only.`)
+        if (!text) return reply(
+            `❌ Usage: ${prefix}setskykey <your-sky-api-key>\n\n` +
+            `Get your API key at: https://sky-host-live--isaacbarasa835.replit.app\n` +
+            `Then deploy with: ${prefix}skydeploy <github-url>`
+        )
+        if (!global.db.data.settings) global.db.data.settings = {}
+        const sky = require('../Library/actions/skyhost')
+        await sky.setKey(text.trim())
+        return reply(`✅ *Sky Hosting API key saved!*\nKey: ***${text.trim().slice(-4)}\n\nNow deploy with: ${prefix}skydeploy <github-url>`)
+    }
+
+    // ── SKY HOSTING DEPLOY ────────────────────────────────────────────────────
+    if (command === 'skydeploy' || command === 'skyhost' || command === 'skylaunch') {
+        if (!isOwner) return reply(`⛔ Owner only.`)
+        const sky = require('../Library/actions/skyhost')
+        const skyKey = sky.setKey ? (global.db?.data?.settings?.skyApiKey || process.env.SKY_HOSTING_API_KEY || '') : ''
+        if (!skyKey) return reply(`❌ Sky Hosting key not set.\nRun: ${prefix}setskykey <your-key>`)
+        if (!text) return reply(
+            `❌ Usage: ${prefix}skydeploy <github-repo-url> [project-name] [branch]\n\n` +
+            `Example: ${prefix}skydeploy https://github.com/bera-tech-ai/my-app\n` +
+            `Or:      ${prefix}skydeploy https://github.com/bera-tech-ai/my-app myapp main`
+        )
+        const parts = text.trim().split(/\s+/)
+        const repoUrl = parts[0]
+        const name = (parts[1] || repoUrl.split('/').pop().replace(/\.git$/, '')).toLowerCase().replace(/[^a-z0-9-]/g, '-')
+        const branch = parts[2] || 'main'
+        if (!/^https?:\/\/github\.com\//i.test(repoUrl)) return reply(`❌ Provide a GitHub URL: https://github.com/owner/repo`)
+
+        await react('🚀')
+        await reply(`╭══〘 *🌩️ SKY HOSTING DEPLOY* 〙═⊷\n┃❍ Project: ${name}\n┃❍ Repo: ${repoUrl}\n┃❍ Branch: ${branch}\n┃\n┃ ⏳ Building... (30-180 seconds)\n┃ Progress updates will appear below.\n╰══════════════════⊷`)
+
+        try {
+            const result = await sky.deployRepo({
+                name, repoUrl, branch,
+                conn, chat: chatId,
+                onTick: (status) => {
+                    const emojis = { queued: '⏳', cloning: '📥', building: '🔨', live: '✅', failed: '❌', error: '❌' }
+                    conn.sendMessage(chatId, { text: `${emojis[status] || '🔄'} *Sky Hosting:* ${status.toUpperCase()}...` }).catch(() => {})
+                }
+            })
+
+            if (result.success) {
+                return reply(
+                    `╭══〘 *✅ DEPLOYED TO SKY HOSTING* 〙═⊷\n` +
+                    `┃❍ *Project:* ${name}\n` +
+                    `┃❍ *Live URL:* ${result.liveUrl}\n` +
+                    `┃❍ *Project ID:* ${result.projectId}\n` +
+                    `┃❍ *Deploy ID:* ${result.deploymentId}\n` +
+                    `┃❍ *Runtime:* ${result.runtime || 'auto-detected'}\n` +
+                    `┃\n` +
+                    `┃ _Manage with .skylist, .skylogs, .skystatus, .skystop_\n` +
+                    `╰══════════════════⊷`
+                )
+            } else {
+                const logs = result.logs ? `\n\n*Build logs:*\n\`\`\`\n${result.logs}\n\`\`\`` : ''
+                return reply(`❌ *Deploy failed:* ${result.error}${logs}`)
+            }
+        } catch (e) {
+            await react('❌')
+            return reply(`❌ Sky deploy error: ${e.message}`)
+        }
+    }
+
+    // ── SKY HOSTING LIST PROJECTS ─────────────────────────────────────────────
+    if (command === 'skylist' || command === 'skyprojects' || command === 'skyhostlist') {
+        if (!isOwner) return reply(`⛔ Owner only.`)
+        const sky = require('../Library/actions/skyhost')
+        const skyKey = global.db?.data?.settings?.skyApiKey || process.env.SKY_HOSTING_API_KEY || ''
+        if (!skyKey) return reply(`❌ Set key first: ${prefix}setskykey <your-key>`)
+        try {
+            const r = await sky.listProjects()
+            if (!r.success) return reply(`❌ ${r.error}`)
+            const projects = r.projects || []
+            if (!projects.length) return reply(`📭 No Sky Hosting projects yet.\nDeploy with: ${prefix}skydeploy <github-url>`)
+            const lines = projects.slice(0, 15).map((p, i) => {
+                const statusEmoji = p.status === 'live' ? '🟢' : p.status === 'building' ? '🔨' : p.status === 'failed' ? '🔴' : '⚪'
+                return `${i+1}. ${statusEmoji} *${p.name}* [${p.status || 'unknown'}]\n   ID: ${p.id}\n${p.liveUrl ? '   🌐 ' + p.liveUrl : ''}`
+            }).join('\n\n')
+            return reply(`╭══〘 *🌩️ SKY HOSTING PROJECTS* 〙═⊷\n┃\n${lines}\n╰══════════════════⊷`)
+        } catch (e) { return reply(`❌ ${e.message}`) }
+    }
+
+    // ── SKY HOSTING STATUS ────────────────────────────────────────────────────
+    if (command === 'skystatus' || command === 'skystat') {
+        if (!isOwner) return reply(`⛔ Owner only.`)
+        const sky = require('../Library/actions/skyhost')
+        if (!text) return reply(`❌ Usage: ${prefix}skystatus <deployment-id>`)
+        try {
+            const r = await sky.getDeployment(text.trim())
+            if (!r.success) return reply(`❌ ${r.error}`)
+            const d = r.deployment
+            const statusEmoji = d.status === 'live' ? '🟢' : d.status === 'building' ? '🔨' : d.status === 'failed' ? '🔴' : '⚪'
+            return reply(
+                `╭══〘 *🌩️ DEPLOYMENT STATUS* 〙═⊷\n` +
+                `┃❍ ID: ${d.id}\n` +
+                `┃❍ Status: ${statusEmoji} ${d.status}\n` +
+                `┃❍ Runtime: ${d.runtime || 'unknown'}\n` +
+                `${d.liveUrl ? '┃❍ URL: ' + d.liveUrl + '\n' : ''}` +
+                `┃❍ Started: ${d.startedAt || d.createdAt || 'unknown'}\n` +
+                `╰══════════════════⊷`
+            )
+        } catch (e) { return reply(`❌ ${e.message}`) }
+    }
+
+    // ── SKY HOSTING LOGS ──────────────────────────────────────────────────────
+    if (command === 'skylogs' || command === 'skylog') {
+        if (!isOwner) return reply(`⛔ Owner only.`)
+        const sky = require('../Library/actions/skyhost')
+        if (!text) return reply(`❌ Usage: ${prefix}skylogs <deployment-id>`)
+        try {
+            const r = await sky.getLogs(text.trim())
+            if (!r.success) return reply(`❌ ${r.error}`)
+            const logs = r.logs || []
+            if (!logs.length) return reply(`📋 No logs yet for deployment ${text.trim()}`)
+            const lines = logs.slice(-25).map(l => `[${l.level || 'info'}] ${l.message}`).join('\n')
+            return reply(`╭══〘 *📋 BUILD LOGS* 〙═⊷\n\`\`\`\n${lines}\n\`\`\`\n╰══════════════════⊷`)
+        } catch (e) { return reply(`❌ ${e.message}`) }
+    }
+
+    // ── SKY HOSTING STOP ──────────────────────────────────────────────────────
+    if (command === 'skystop' || command === 'skykill') {
+        if (!isOwner) return reply(`⛔ Owner only.`)
+        const sky = require('../Library/actions/skyhost')
+        if (!text) return reply(`❌ Usage: ${prefix}skystop <deployment-id>`)
+        try {
+            const r = await sky.deleteDeployment(text.trim())
+            if (r.success) return reply(`🛑 Deployment ${text.trim()} stopped and removed.`)
+            return reply(`❌ ${r.error}`)
+        } catch (e) { return reply(`❌ ${e.message}`) }
+    }
+
+    // ── SKY HOSTING DELETE PROJECT ────────────────────────────────────────────
+    if (command === 'skydelete' || command === 'skyremove') {
+        if (!isOwner) return reply(`⛔ Owner only.`)
+        const sky = require('../Library/actions/skyhost')
+        if (!text) return reply(`❌ Usage: ${prefix}skydelete <project-id>`)
+        try {
+            const r = await sky.deleteProject(text.trim())
+            if (r.success) return reply(`🗑️ Project ${text.trim()} permanently deleted.`)
+            return reply(`❌ ${r.error}`)
+        } catch (e) { return reply(`❌ ${e.message}`) }
+    }
+
+    // ── SKY HOSTING HEALTH ────────────────────────────────────────────────────
+    if (command === 'skyhealth' || command === 'skystatus') {
+        const sky = require('../Library/actions/skyhost')
+        try {
+            const ok = await sky.checkHealth()
+            return reply(ok
+                ? `✅ *Sky Hosting API is online!*\nDeploy with: ${prefix}skydeploy <github-url>`
+                : `❌ *Sky Hosting API is unreachable.*\nTry again later or check https://sky-host-live--isaacbarasa835.replit.app`
+            )
+        } catch (e) { return reply(`❌ ${e.message}`) }
+    }
+
 }
 
-handle.command = ['update','reload','hotreload','selfupdate','up','broadcast', 'backup', 'stats', 'ban', 'unban', 'premium', 'depremium',
+handle.command = ['dbstatus', 'update','reload','hotreload','selfupdate','up','broadcast', 'backup', 'stats', 'ban', 'unban', 'premium', 'depremium',
     'autoreply', 'schedule', 'listusers', 'resetlimit', 'cleandb', 'mode',
-    'autostatusview', 'statusview', 'autotyping', 'autobio',
+    'setprefix', 'setsetting', 'getsetting', 'resetsetting',
+    'autostatusview', 'statusview', 'autoreadstatus', 'autostatuslike', 'statuslike', 'autolikestatus', 'autotyping', 'autobio',
     'addbio', 'setbio', 'listbios', 'clearbio', 'noprefix',
-    'setgitusername', 'setgittoken', 'setbhkey', 'myconfig', 'mykeys', 'configs',
-    'deploy', 'skydeploy', 'host',
+    'setgitusername', 'setgittoken', 'setbhkey', 'psetbhkey', 'myconfig', 'mykeys', 'configs',
+    'deploy', 'skydeploy', 'skyhost', 'skylaunch', 'host',
+    'setskykey', 'skykey', 'setskyapikey',
+    'skylist', 'skyprojects', 'skyhostlist',
+    'skystatus', 'skystat',
+    'skylogs', 'skylog',
+    'skystop', 'skykill',
+    'skydelete', 'skyremove',
+    'skyhealth',
+    'vercel', 'vdeploy', 'deployvercl', 'setvercel', 'verceltoken', 'vercellist', 'vprojects',
     // Shell/eval commands
-    'bash', 'shell', 'exec', 'run', 'terminal', 'cmd',
-    'eval', 'js', 'jseval', 'evaljs',
+    'bash', 'shell', 'sh', 'exec', 'run', 'terminal', 'cmd',
+    'eval', 'js', 'jseval', 'evaljs', '#',
     // User mgmt
     'getpp', 'profilepic', 'pfp', 'getpfp',
     'block', 'unblock', 'blocklist', 'listblocked', 'blocked',

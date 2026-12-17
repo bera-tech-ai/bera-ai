@@ -1,6 +1,7 @@
 const { exec } = require('child_process')
 const path = require('path')
 const fs = require('fs')
+const { safeChildEnv } = require('../lib/agent-sandbox')
 
 const WORK_DIR = path.resolve('./workspace')
 if (!fs.existsSync(WORK_DIR)) fs.mkdirSync(WORK_DIR, { recursive: true })
@@ -11,11 +12,14 @@ const run = (cmd, cwd = WORK_DIR, env = {}) => {
             cwd,
             timeout: 120000,
             maxBuffer: 1024 * 1024 * 10,
-            env: { ...process.env, ...env }
+            // Phase 1 sandbox: shell children never inherit bot credentials.
+            env: safeChildEnv(env)
         }, (err, stdout, stderr) => {
             const out = (stdout || '').trim()
             const errOut = (stderr || '').trim()
-            if (err && !out) return resolve({ success: false, output: errOut || err.message })
+            // Success means the command actually exited 0 — a failed command
+            // that printed something is still a failure.
+            if (err) return resolve({ success: false, output: out || errOut || err.message })
             resolve({ success: true, output: out || errOut || 'Done.' })
         })
     })

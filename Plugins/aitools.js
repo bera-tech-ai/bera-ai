@@ -5,9 +5,9 @@
 //           essay, cover, email, reply2, code2eng, eng2code, debugcode,
 //           sentiment, keyword, complete, expand
 
-const axios = require('axios')
 const { sendButtons } = require('gifted-btns')
 const { getBtnMode } = require('../Library/actions/btnmode')
+const xcasper = require('../Library/actions/xcasper')
 
 const handle = {}
 handle.command = [
@@ -72,36 +72,12 @@ handle.help = [
     'bioai <info>          — Write a bio',
 ]
 
-// Chat with Bera's AI using the ChatBera system (fallback to built-in logic)
+// Chat with Bera's AI using the verified centralized Xcasper client.
 const askAI = async (prompt) => {
-    const APISKEITH = 'https://apiskeith.top'
-    const AI_ENDPOINTS = [
-        { url: `${APISKEITH}/ai/gpt41Nano`, param: 'q' },
-        { url: `${APISKEITH}/ai/gpt`,       param: 'q' },
-        { url: 'https://bk9.fun/ai/gpt',    param: 'q' },
-    ]
-
-    // Try apiskeith endpoints first (free, no key needed)
-    for (const ep of AI_ENDPOINTS) {
-        try {
-            const res = await axios.get(ep.url, { params: { [ep.param]: prompt.slice(0, 500) }, timeout: 15000 })
-            const result = res.data?.result || res.data?.answer || res.data?.response || res.data?.reply
-            if (typeof result === 'string' && result.length > 5) return result.slice(0, 1200)
-        } catch {}
-    }
-
-    // Fallback: try Xwolf Gemini AI
     try {
-        const res = await axios.get('https://apis.xwolf.space/api/ai/gemini', {
-            params: { q: prompt.slice(0, 500) },
-            timeout: 15000
-        })
-        const txt = res.data?.result || res.data?.response || res.data?.answer ||
-                    (typeof res.data === 'string' ? res.data : null)
-        if (txt && typeof txt === 'string' && txt.trim().length > 5) return txt.trim().slice(0, 1000)
-    } catch {}
-
-    return null
+        const result = await xcasper.chat([{ role: 'user', content: String(prompt).slice(0, 14000) }])
+        return result.success ? result.text.slice(0, 4000) : null
+    } catch { return null }
 }
 
 const EMOJI_MAP = {
@@ -146,21 +122,21 @@ const PROMPTS = {
     cover:       t => `Write a compelling 3-paragraph cover letter for a ${t} position.\n\nParagraph 1: Hook + why you want this role\nParagraph 2: Your top 2-3 relevant skills with specific examples\nParagraph 3: Call to action + closing`,
     email:       t => `Write a clear, professional email about:\n\n${t}\n\nInclude: appropriate subject line, greeting, concise body, and professional closing.`,
 
-    code2eng: t => `You are a senior software engineer. Analyze and explain the following code comprehensively:\n\n\`\`\`\n${t}\n\`\`\`\n\nProvide:\n1. **What it does** (1-2 sentence summary)\n2. **How it works** (step-by-step walkthrough)\n3. **Key concepts used** (data structures, algorithms, patterns)\n4. **Potential issues** (edge cases, performance, security)\n5. **Improvements** (better ways to write it if any)`,
+    code2eng: t => `You are a senior software engineer. Analyze and explain the following code comprehensively:\n\n\`\`\`\n${t.slice(0, 3500)}\n\`\`\`\n\nProvide:\n1. **What it does** (1-2 sentence summary)\n2. **How it works** (step-by-step walkthrough)\n3. **Key concepts used** (data structures, algorithms, patterns)\n4. **Potential issues** (edge cases, performance, security)\n5. **Improvements** (better ways to write it if any)`,
 
     eng2code: (t) => {
         const lang = LANG_DETECT(t)
         return `You are a senior ${lang} developer. Write complete, production-ready ${lang} code for the following task:\n\n${t}\n\nRequirements:\n- ALL imports/requires at the top\n- Proper error handling (try/catch)\n- Input validation\n- Clear variable names\n- Brief comments for complex logic\n- Working example usage at the bottom\n- NO placeholder code — everything must be fully implemented\n\nReturn ONLY the code in a markdown code block with the correct language tag.`
     },
 
-    debugcode: t => `You are an expert debugger and code reviewer. Analyze this code for ALL issues:\n\n\`\`\`\n${t}\n\`\`\`\n\nProvide:\n1. **Bugs Found** — list each bug with line reference and exact description\n2. **Root Cause** — why each bug occurs\n3. **Fixed Code** — the complete corrected version in a code block\n4. **What Changed** — clear explanation of every fix\n5. **Prevention** — how to avoid these bugs in the future\n\nIf no bugs found, say so clearly and suggest optimizations instead.`,
+    debugcode: t => `You are an expert debugger and code reviewer. Analyze this code for ALL issues:\n\n\`\`\`\n${t.slice(0, 3500)}\n\`\`\`\n\nProvide:\n1. **Bugs Found** — list each bug with line reference and exact description\n2. **Root Cause** — why each bug occurs\n3. **Fixed Code** — the complete corrected version in a code block\n4. **What Changed** — clear explanation of every fix\n5. **Prevention** — how to avoid these bugs in the future\n\nIf no bugs found, say so clearly and suggest optimizations instead.`,
 
-    sentiment:   t => `Analyze the emotional tone and sentiment of the following text:\n\n${t}\n\nReturn:\n• **Overall Sentiment**: Positive / Negative / Neutral / Mixed\n• **Dominant Emotion**: (joy, anger, fear, sadness, surprise, disgust, etc.)\n• **Confidence**: X%\n• **Tone**: (formal, casual, sarcastic, urgent, etc.)\n• **Key Indicators**: the specific words/phrases that drove this analysis`,
-    keyword:     t => `Extract the most important keywords and key phrases from this text. Rank by relevance:\n\n${t}\n\nFormat as numbered list with each keyword/phrase and a brief note on why it's significant.`,
+    sentiment:   t => `Analyze the emotional tone and sentiment of the following text:\n\n${t.slice(0, 2000)}\n\nReturn:\n• **Overall Sentiment**: Positive / Negative / Neutral / Mixed\n• **Dominant Emotion**: (joy, anger, fear, sadness, surprise, disgust, etc.)\n• **Confidence**: X%\n• **Tone**: (formal, casual, sarcastic, urgent, etc.)\n• **Key Indicators**: the specific words/phrases that drove this analysis`,
+    keyword:     t => `Extract the most important keywords and key phrases from this text. Rank by relevance:\n\n${t.slice(0, 2000)}\n\nFormat as numbered list with each keyword/phrase and a brief note on why it's significant.`,
     complete:    t => `Continue and complete the following text naturally. Match the tone, style, and context exactly:\n\n${t}`,
     expand:      t => `Expand the following into a detailed, comprehensive version. Add context, examples, data points, and elaboration:\n\n${t}`,
-    synonym:     t => `Provide 10 synonyms for: "${t}"\n\nFor each: word — brief context note (when to use it). Group by formality level.`,
-    antonym:     t => `Provide 8 antonyms for: "${t}"\n\nFor each: antonym — brief context note. Note any nuances in meaning.`,
+    synonym:     t => `Provide 10 synonyms for: "${t.slice(0, 100)}"\n\nFor each: word — brief context note (when to use it). Group by formality level.`,
+    antonym:     t => `Provide 8 antonyms for: "${t.slice(0, 100)}"\n\nFor each: antonym — brief context note. Note any nuances in meaning.`,
     acronym:     t => `Create 3 creative, memorable acronym meanings for the letters: ${t.toUpperCase()}\n\nMake each one thematic — professional, fun, and inspirational versions.`,
     nameai:      t => `Generate 10 creative, memorable brand/product names for: ${t}\n\nFor each name:\n- The name\n- 1-sentence tagline\n- Why it works (briefly)\n\nMix short/punchy names with more descriptive ones.`,
     sloganai:    t => `Generate 8 powerful, punchy slogans for: ${t}\n\nMix different styles: emotional appeal, benefit-focused, action-driven, humorous, bold statement.`,

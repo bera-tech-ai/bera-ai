@@ -1,7 +1,8 @@
 const { nickAi, MAX_HISTORY } = require('../Library/lib/bera')
+const { getToggle, setToggle } = require('../Library/lib/bot-settings')
 const config = require('../Config')
 const { detectIntent } = require('../Library/router')
-const { cloneRepo, setupRepoRemote, gitPush, gitStatus, gitLog, listWorkspace, runShell } = require('../Library/actions/shell')
+const { cloneRepo, setupRepoRemote, gitPush, gitStatus, gitLog, runShell } = require('../Library/actions/shell')
 const {
     getUser: ghUser, getOwner, listRepos, createRepo, deleteRepo, getRepo,
     listFiles: ghListFiles, getFile: ghGetFile, upsertFile, pushMultipleFiles,
@@ -15,10 +16,15 @@ const { analyzeImageFromBuffer } = require('../Library/actions/vision')
 const { readFile, writeFile, listFiles, deleteFile } = require('../Library/actions/files')
 const { evalJS } = require('../Library/actions/jseval')
 const { validateAndFixCode } = require('../Library/actions/beraai')
-const { planTask, summarizeResults } = require('../Library/actions/agent')
+const { planTask, summarizeResults, runAgentParallel } = require('../Library/actions/agent')
+const { listWorkspace, writeWorkspaceFile, readWorkspaceFile, mkdirWorkspace, workspaceInfo, getUserWorkspace } = require('../Library/lib/workspace')
+const { semanticRoute } = require('../Library/lib/semanticRouter')
+const pluginLoader = require('../Library/lib/pluginLoader')
 const { translate } = require('../Library/actions/translate')
 const { download, detectPlatform } = require('../Library/actions/downloader')
 const { listServers, getServerStatus, powerAction, sendCommand, formatUptime, statusEmoji } = require('../Library/actions/pterodactyl')
+const { deployRepo, listProjects, getDeployment, getLogs, deleteProject } = require('../Library/actions/skyhost')
+const { scrapePage, extractLinks, extractEmails, extractPhones } = require('../Library/actions/scraper')
 const {
     gtLyrics, gtDefine, gtDictionary, gtGoogle, gtWiki, gtWeather,
     gtYtMp3, gtYtMp4, gtTikTok, gtInstagram, gtTwitter, gtSpotifyDl,
@@ -26,6 +32,8 @@ const {
     gtLiveScore, gtPredictions, gtStandings, gtImage, gtBible, gtWallpaper,
     gtClassifyIntent
 } = require('../Library/actions/giftedapi')
+const { addRequesterMention } = require('../Library/lib/group-mentions')
+const { sendAudioMessage } = require('../Library/actions/whatsapp-media')
 
 const getUserHistory = (sender) => {
     if (!global.db.data.users[sender]) global.db.data.users[sender] = {}
@@ -69,7 +77,7 @@ const askNick = async (m, conn, reply, sender, userText, imageBuffer = null) => 
     history.push({ role: 'user', content: imageBuffer ? `[image] ${userText}` : userText })
     history.push({ role: 'assistant', content: answer })
 
-    const sent = await conn.sendMessage(m.chat, { text: answer, linkPreview: false }, { quoted: m })
+    const sent = await conn.sendMessage(m.chat, addRequesterMention(m, answer, { linkPreview: false }), { quoted: m })
     const msgId = sent?.key?.id
 
     const userData = global.db.data.users[sender]
@@ -82,8 +90,6 @@ const askNick = async (m, conn, reply, sender, userText, imageBuffer = null) => 
 }
 
 const handleAction = async (m, conn, reply, text, sender, imageBuffer) => {
-    const intent = detectIntent(text)
-
     const ownerNum = (config.owner || config.ownerNumber || '254116763755').replace(/[^0-9]/g, '')
     const senderNum = (sender || '').replace(/[^0-9]/g, '')
     const isOwner = senderNum === ownerNum || (Array.isArray(global.db?.data?.settings?.sudo) && global.db.data.settings.sudo.includes(senderNum))
@@ -94,6 +100,85 @@ const handleAction = async (m, conn, reply, text, sender, imageBuffer) => {
             isAdmin = meta?.participants?.find(p => p.id.split('@')[0] === senderNum)?.admin != null
         }
     } catch {}
+
+    if (!imageBuffer && text) {
+        const { parseMovieLookupTitle, parseWebSearchQuery } = require('../Library/actions/command-intent')
+        const movieTitle = parseMovieLookupTitle(text)
+        if (movieTitle) {
+            await react(conn, m, '🎬')
+            const result = await require('../Handler').runCommand('tvshow', movieTitle, m, conn, { captureOnly: true })
+            await react(conn, m, result?.success ? '✅' : '❌')
+            return reply(result?.message || result?.error || `No movie results found for ${movieTitle}.`)
+        }
+
+        const searchQuery = parseWebSearchQuery(text)
+        if (searchQuery) {
+            const { webSearch, formatSearchResults } = require('../Library/actions/web-search')
+            await react(conn, m, '🔎')
+            const result = await webSearch(searchQuery)
+            await react(conn, m, result.success ? '✅' : '❌')
+            return reply(formatSearchResults(searchQuery, result))
+        }
+    }
+
+    // ── Plugin matching — check before intent routing ─────────────────────────
+    if (!imageBuffer && text) {
+        const matchedPlugin = pluginLoader.matchPlugin(text)
+        if (matchedPlugin) {
+            await react(conn, m, '🔌')
+            try {
+                const result = await pluginLoader.executePlugin(matchedPlugin, {
+                    text, m, conn, reply, sender, isOwner, isAdmin,
+                    react: (e) => react(conn, m, e)
+                })
+                await react(conn, m, result.success ? '✅' : '❌')
+                if (result.output) return reply(result.output)
+                return
+            } catch (e) {
+                await react(conn, m, '❌')
+                return reply(`❌ Plugin error: ${e.message}`)
+            }
+        }
+    }
+
+    const intent = detectIntent(text)
+
+    // Host/account-level intents are owner-only, whichever route reached
+    // handleAction (natural language, .bera, or the Handler fallback).
+    const OWNER_ONLY_INTENTS = [
+        'shell', 'js_eval', 'code_run', 'git_clone', 'git_push',
+        'github_delete_repo', 'github_create_repo', 'github_create_project',
+        'github_push_file', 'pm2_restart', 'pm2_stop', 'file_read', 'file_write'
+    ]
+    if (OWNER_ONLY_INTENTS.includes(intent) && !isOwner) {
+        return reply('⛔ That action is restricted to the bot owner.')
+    }
+
+    if (!imageBuffer) {
+        const projectBuild = require('../Library/actions/project-build')
+        if (projectBuild.looksLikeProjectRevision(text, sender)) {
+            await react(conn, m, '✏️')
+            try {
+                const result = await projectBuild.runProjectRevision(text, { userId: sender, conn, chat: m.chat, message: m })
+                await react(conn, m, result.success ? '✅' : '⚠️')
+                return result
+            } catch (e) {
+                await react(conn, m, '❌')
+                return reply(`❌ Project revision failed: ${e.message}`)
+            }
+        }
+        if (projectBuild.looksLikeProjectBuild(text)) {
+            await react(conn, m, '🏗️')
+            try {
+                const result = await projectBuild.runProjectBuild(text, { userId: sender, conn, chat: m.chat, message: m })
+                await react(conn, m, result.success ? '✅' : '⚠️')
+                return result
+            } catch (e) {
+                await react(conn, m, '❌')
+                return reply(`❌ Project build failed: ${e.message}`)
+            }
+        }
+    }
 
     if (imageBuffer) {
         const wantsCreate = /\b(create|generate|make|draw|similar|like this|same style)\b/i.test(text)
@@ -150,20 +235,21 @@ const handleAction = async (m, conn, reply, text, sender, imageBuffer) => {
         const res = await searchAndDownload(query)
         if (!res.success) {
             await react(conn, m, '❌')
-            return reply(`❌ Couldn't find that: ${res.error}`)
+            return reply(res.stage === 'download' ? `🎵 Found *${query}*, but the audio download failed — the music service glitched. Try again in a moment.` : `❌ Couldn't find that song. Try a different name or check the spelling.`)
         }
         await react(conn, m, '✅')
         const infoLine = `🎵 *${res.title}*${res.channel ? `\n${res.channel}` : ''}${res.duration ? ` · ${res.duration}` : ''}`
-        if (typeof res.audioUrl !== 'string' || !res.audioUrl.startsWith('http')) {
+        const hasAudioUrl = typeof res.audioUrl === 'string' && res.audioUrl.startsWith('http')
+        const hasAudioBuf = Buffer.isBuffer(res.audioBuffer)
+        if (!hasAudioUrl && !hasAudioBuf) {
             await react(conn, m, '❌')
             return reply(`❌ Got an invalid audio link. Try a different song name.`)
         }
-        await conn.sendMessage(m.chat, {
-            audio: { url: res.audioUrl },
-            mimetype: 'audio/mp4',
-            ptt: false,
-            fileName: `${res.title}.mp3`
-        }, { quoted: m })
+        await sendAudioMessage(conn, m.chat, hasAudioUrl ? res.audioUrl : res.audioBuffer, {
+            mimetype: 'audio/mpeg',
+            fileName: `${res.title || query}.mp3`,
+            quoted: m
+        })
         const thumbUrl = typeof res.thumbnail === 'string' && res.thumbnail.startsWith('http') ? res.thumbnail : ''
         if (thumbUrl) {
             return conn.sendMessage(m.chat, { image: { url: thumbUrl }, caption: infoLine })
@@ -196,7 +282,7 @@ const handleAction = async (m, conn, reply, text, sender, imageBuffer) => {
             return reply(`✅ Cloned \`${folderName}\` — GitHub repo creation failed: ${ghRes.error}`)
         }
 
-        const token = process.env.GITHUB_TOKEN
+        const token = require('../Library/actions/github').getToken()
         const remoteRes = await setupRepoRemote(folderName, ghUsername, folderName, token)
 
         global.db.data.settings = global.db.data.settings || {}
@@ -536,12 +622,23 @@ const handleAction = async (m, conn, reply, text, sender, imageBuffer) => {
             await react(conn, m, '✅')
             return reply(`✅ Deleted \`${nameMatch[1]}\``)
         }
+        const { isGitHubStatusQuery } = require('../Library/actions/command-intent')
+        if (isGitHubStatusQuery(text)) {
+            const github = require('../Library/actions/github')
+            if (!github.getToken()) return reply('❌ GitHub is not connected: no token is configured. The owner can use .setghkey in a private chat.')
+            const user = await github.getUser()
+            if (!user?.login) return reply(`❌ GitHub authentication could not be verified${user?.error ? `: ${user.error}` : ''}. The owner can re-run .setghkey privately.`)
+            await react(conn, m, '✅')
+            return reply(`✅ GitHub authentication verified for *@${user.login}*. Repository access depends on the configured token permissions; this does not imply full account access.`)
+        }
         if (/\b(access|reach|connect|have|got|can you|do you)\b/.test(t) ||
             /\b(github|repos?|repositories)\b/.test(t)) {
-            const res = await listRepos().catch(() => null)
-            const count = Array.isArray(res) ? res.length : '?'
+            const res = await listRepos().catch(error => ({ error: error.message }))
+            if (res?.error) return reply(`❌ GitHub: ${res.error}`)
+            if (!Array.isArray(res)) return reply('❌ GitHub did not return a repository list.')
+            const lines = res.map(repo => `${repo.private ? '🔒' : '🌐'} *${repo.name}* — ${repo.url}`).join('\n')
             await react(conn, m, '✅')
-            return reply(`Yes, I have full GitHub access as *bera-tech-ai* 🐙\n\nI can:\n• List your repos (${count} so far)\n• Create or delete repos\n• Clone any repo\n• Push code\n\nWhat do you need?`)
+            return reply(`✅ GitHub returned ${res.length} accessible repositories:\n${lines || '(No repositories found.)'}`)
         }
         await react(conn, m, '❌')
         return reply(`❌ Try: "list repos", "create repo <name>", "delete repo <name>"`)
@@ -845,7 +942,7 @@ const handleAction = async (m, conn, reply, text, sender, imageBuffer) => {
         )
     }
 
-    // ── Voice note transcription (explicit only) ──────────────────────────────
+    // ── Voice note transcription (explicit, quoted) ───────────────────────────
     // Triggered by: quoting a voice note and saying "bera transcribe this"
     //           or: .transcribe command while quoting a voice note
     if (intent === 'transcribe') {
@@ -864,7 +961,7 @@ const handleAction = async (m, conn, reply, text, sender, imageBuffer) => {
                 `2. Quote (reply to) it\n` +
                 `3. Say: *bera transcribe this*\n` +
                 `   or use: *.transcribe*\n\n` +
-                `_I only transcribe when you specifically ask — I don't listen to every voice note automatically._`
+                `_Tip: you can also just send me a voice note directly — in PMs I listen automatically, and in groups I listen to the owner's voice notes._`
             )
         }
 
@@ -1089,7 +1186,7 @@ Start immediately with the code — no lengthy intro.`
 
         try {
             const { generateAdvancedReply } = require('../Library/actions/beraai')
-            const r = await generateAdvancedReply(buildPrompt, m.chat + '_build', null, null)
+            const r = await generateAdvancedReply(buildPrompt, m.chat + '_build', conn, m)
             if (r.success && r.reply) {
                 const validated = await validateAndFixCode(r.reply, task)
                 await react(conn, m, validated.errors.length ? '⚠️' : '✅')
@@ -1115,7 +1212,7 @@ Start immediately with the code — no lengthy intro.`
 
         try {
             const { generateAdvancedReply } = require('../Library/actions/beraai')
-            const r = await generateAdvancedReply(prompt, m.chat + '_explain', null, null)
+            const r = await generateAdvancedReply(prompt, m.chat + '_explain', conn, m)
             if (r.success && r.reply) {
                 await react(conn, m, '✅')
                 return reply(`🧠 *Code Analysis:*\n\n${r.reply}`)
@@ -1125,62 +1222,232 @@ Start immediately with the code — no lengthy intro.`
         return reply(`❌ Could not analyze the code. Try quoting a message with code first.`)
     }
 
+    if (intent === 'list_tools') {
+        await react(conn, m, '🛠️')
+        const { executeToolCall } = require('../Library/actions/beraai')
+        const result = await executeToolCall({ tool: 'list_tools' }, m.chat, conn, m)
+        return reply(result)
+    }
+
     if (intent === 'agent') {
         await react(conn, m, '🤖')
         const task = text.replace(/\b(agent|automate|plan and execute|do the following|step by step)\b/gi, '').trim() || text
-        if (!task || task.length < 5) return reply(`❌ Describe what you want me to do. E.g: "agent: list all workspace files and push them to github"`)
+        if (!task || task.length < 5) return reply(`❌ Describe what you want me to do. E.g: "agent: create a folder called projects with files index.js and README.md"`)
 
-        await reply(`🤖 *Planning task...*\n_"${task}"_`)
-        const plan = await planTask(task)
-        if (!plan.success) return reply(`❌ Couldn't plan this task: ${plan.error}`)
-
-        const steps = plan.plan.steps
-        await reply(`📋 *Plan:* ${plan.plan.plan}\n\n${steps.map((s, i) => `${i + 1}. ${s.desc}`).join('\n')}\n\n_Executing..._`)
-
-        const results = []
-        for (const step of steps) {
-            let result = { success: false, output: 'Unknown action' }
-            try {
-                if (step.action === 'shell') {
-                    result = await runShell(step.args?.cmd || '')
-                } else if (step.action === 'file_read') {
-                    const r = readFile(step.args?.path || '')
-                    result = { success: r.success, output: r.content || r.error }
-                } else if (step.action === 'file_write') {
-                    const r = writeFile(step.args?.path || '', step.args?.content || '')
-                    result = { success: r.success, output: r.success ? `Written: ${r.path}` : r.error }
-                } else if (step.action === 'js_eval') {
-                    result = await evalJS(step.args?.code || '')
-                } else if (step.action === 'search') {
-                    const r = await webSearch(step.args?.query || '')
-                    result = { success: r.success, output: r.result || r.error }
-                } else if (step.action === 'git_clone') {
-                    result = await cloneRepo(step.args?.url || '')
-                } else if (step.action === 'git_push') {
-                    result = await gitPush(step.args?.folder || '')
-                } else if (step.action === 'image_gen') {
-                    const r = await generateImage(step.args?.prompt || '')
-                    result = { success: r.success, output: r.success ? '[image generated]' : r.error }
-                    if (r.success) {
-                        if (r.buffer) await conn.sendMessage(m.chat, { image: r.buffer, caption: step.args?.prompt }, { quoted: m })
-                        else if (r.url) await conn.sendMessage(m.chat, { image: { url: r.url }, caption: step.args?.prompt }, { quoted: m })
-                    }
-                } else if (step.action === 'music') {
-                    const r = await searchAndDownload(step.args?.query || '')
-                    result = { success: r.success, output: r.success ? r.title : r.error }
-                    if (r.success && r.audioUrl) {
-                        await conn.sendMessage(m.chat, { audio: { url: r.audioUrl }, mimetype: 'audio/mp4', ptt: false }, { quoted: m })
-                    }
-                }
-            } catch (e) {
-                result = { success: false, output: e.message }
-            }
-            results.push({ desc: step.desc, ...result })
+        const { parseMovieLookupTitle, isGitHubStatusQuery } = require('../Library/actions/command-intent')
+        const { executeStep } = require('../Library/actions/agent')
+        if (isGitHubStatusQuery(task)) {
+            const checked = await executeStep({ action: 'github_manage', args: { action: 'whoami' }, desc: 'Verify GitHub authentication' }, conn, m.chat, m, { userId: sender })
+            await react(conn, m, checked.success ? '✅' : '❌')
+            return reply(checked.output || 'GitHub status could not be verified.')
+        }
+        const movieTitle = parseMovieLookupTitle(task)
+        if (movieTitle) {
+            const result = await executeStep({ action: 'run_bot_command', args: { command: 'tvshow', args: movieTitle }, desc: `Look up movie: ${movieTitle}` }, conn, m.chat, m, { userId: sender })
+            await react(conn, m, result.success ? '✅' : '❌')
+            return reply(result.output || 'The movie command returned no result.')
         }
 
+        // Workspace path for this user so created files persist
+        const wsDir = getUserWorkspace(sender)
+
+        // Execute silently — no plan narration, no step-by-step, just the result
+        react(conn, m, '🔄')
+        conn.sendPresenceUpdate('composing', m.chat).catch(() => {})
+
+        const plan = await planTask(task)
+        if (!plan.success) {
+            await react(conn, m, '❌')
+            return reply(`❌ Could not plan: ${plan.error}`)
+        }
+
+        const steps = (plan.plan?.steps || plan.steps || [])
+
+        const results = await runAgentParallel(steps, conn, m.chat, m,
+            { userId: sender },
+            (stepResult) => {
+                if (stepResult._media === 'image' && stepResult._url) {
+                    conn.sendMessage(m.chat, { image: { url: stepResult._url }, caption: stepResult.desc }, { quoted: m }).catch(() => {})
+                } else if (stepResult._media === 'audio' && stepResult._url) {
+                    conn.sendMessage(m.chat, { audio: { url: stepResult._url }, mimetype: 'audio/mpeg', ptt: false }, { quoted: m }).catch(() => {})
+                }
+            }
+        )
+
+        const ok = results.filter(r => r.success).length
         const summary = await summarizeResults(task, results)
+        await react(conn, m, ok === results.length ? '✅' : ok > 0 ? '⚠️' : '❌')
+        return reply(summary || `✅ Done! (${ok}/${results.length} steps succeeded)`)
+    }
+
+    if (intent === 'workspace_cmd') {
+        await react(conn, m, '📁')
+        const t = text.toLowerCase()
+
+        // list workspace
+        if (/\b(list|ls|show|contents?|files?|what.{0,10}in)\b/.test(t) || /^(my workspace|workspace)$/.test(t)) {
+            const r = listWorkspace(sender)
+            await react(conn, m, '✅')
+            return reply(r.output)
+        }
+
+        // workspace info
+        if (/\b(info|size|about)\b/.test(t)) {
+            const r = workspaceInfo(sender)
+            await react(conn, m, '✅')
+            return reply(r.output)
+        }
+
+        // create folder in workspace — regex handles: 'named X', 'called X', bare 'folder X'
+        const mkMatch = text.match(/\b(?:create|make|mkdir)\b.{0,30}(?:folder|dir(?:ectory)?)\s+(?:(?:named?|called?)\s+)?["']?(\S+?)["']?(?=\s|$)/i)
+        if (mkMatch) {
+            const r = mkdirWorkspace(sender, mkMatch[1])
+            await react(conn, m, r.success ? '✅' : '❌')
+            return reply(r.output)
+        }
+
+        // write file in workspace
+        const writeMatch = text.match(/\b(?:create|write|save|make)\b.{0,20}file\b.{0,30}["\s](\S+)/i)
+        if (writeMatch) {
+            const r = writeWorkspaceFile(sender, writeMatch[1], '')
+            await react(conn, m, r.success ? '✅' : '❌')
+            return reply(r.output)
+        }
+
+        // read file from workspace
+        const readMatch = text.match(/\b(?:read|show|cat|open)\b.{0,20}["\s](\S+\.\w+)/i)
+        if (readMatch) {
+            const r = readWorkspaceFile(sender, readMatch[1])
+            await react(conn, m, r.success ? '✅' : '❌')
+            return reply(r.success ? `📄 *${readMatch[1]}*\n\`\`\`\n${r.output}\n\`\`\`` : r.output)
+        }
+
+        // default: list
+        const r = listWorkspace(sender)
         await react(conn, m, '✅')
-        return reply(`✅ *Done!*\n\n${summary}`)
+        return reply(r.output)
+    }
+
+    // ── Create folder in workspace ─────────────────────────────────────────────
+    if (intent === 'mkdir_workspace') {
+        await react(conn, m, '📁')
+        const nameMatch = text.match(/\b(?:create|make|mkdir)\b.{0,40}\b(?:folder|directory|dir)\b\s+(?:(?:named?|called?)\s+)?["']?([^\s"']+)["']?/i)
+            || text.match(/\b(?:folder|directory|dir)\b\s+(?:named?|called?)?\s*["']?([^\s"']+)["']?/i)
+        if (!nameMatch || !nameMatch[1]) return reply(`❌ Please specify a folder name.\nExample: _create a folder named projects_`)
+        const folderName = nameMatch[1].replace(/[^a-zA-Z0-9_\-. /]/g, '').trim()
+        if (!folderName) return reply(`❌ Invalid folder name.`)
+        const r = mkdirWorkspace(sender, folderName)
+        await react(conn, m, r.success ? '✅' : '❌')
+        return reply(r.output)
+    }
+
+    // ── Create/write a file in workspace ──────────────────────────────────────
+    if (intent === 'file_write') {
+        await react(conn, m, '✍️')
+        const quoted = m.quoted?.text || m.quoted?.body || ''
+        const nameMatch = text.match(/\b(?:create|write|make|save|touch|edit|update|modify)\b.{0,30}(?:file\s+)?(?:named?|called?)?\s*["']?([^\s"']+\.[a-zA-Z0-9]+)["']?/i)
+        if (!nameMatch) return reply(`❌ Specify a filename with extension.\nExample: _create a file hello.js_\n\nQuote a message to set its content.`)
+        const filename = nameMatch[1]
+        const content = quoted || text.replace(nameMatch[0], '').trim()
+        const r = writeWorkspaceFile(sender, filename, content)
+        await react(conn, m, r.success ? '✅' : '❌')
+        return reply(r.output)
+    }
+
+    // ── Web scrape ─────────────────────────────────────────────────────────────
+    if (intent === 'web_scrape') {
+        await react(conn, m, '🌐')
+        const urlMatch = text.match(/https?:\/\/[^\s]+/)
+            || (m.quoted?.text || m.quoted?.body || '').match(/https?:\/\/[^\s]+/)
+        if (!urlMatch) return reply(`❌ Please include or quote the URL to scrape.\nExample: _scrape https://example.com_`)
+        const url = urlMatch[0].replace(/[)>\]"']+$/, '')
+        const t = text.toLowerCase()
+        let result
+        if (/email/i.test(t)) {
+            result = await extractEmails(url)
+            if (!result.success) { await react(conn, m, '❌'); return reply(`❌ ${result.error}`) }
+            if (!result.emails?.length) return reply(`No emails found on ${url}`)
+            await react(conn, m, '✅')
+            return reply(`📧 *Emails from* ${url}\n\n${result.emails.join('\n')}`)
+        }
+        if (/phone|number/i.test(t)) {
+            result = await extractPhones(url)
+            if (!result.success) { await react(conn, m, '❌'); return reply(`❌ ${result.error}`) }
+            if (!result.phones?.length) return reply(`No phone numbers found on ${url}`)
+            await react(conn, m, '✅')
+            return reply(`📞 *Phones from* ${url}\n\n${result.phones.join('\n')}`)
+        }
+        if (/links?|urls?/i.test(t)) {
+            result = await extractLinks(url)
+            if (!result.success) { await react(conn, m, '❌'); return reply(`❌ ${result.error}`) }
+            const links = (result.links || []).slice(0, 20).map(l => `🔗 ${l.text ? `[${l.text.slice(0,40)}] ` : ''}${l.url}`).join('\n')
+            await react(conn, m, '✅')
+            return reply(`🔗 *Links from* ${url}\n\n${links}`)
+        }
+        result = await scrapePage(url)
+        if (!result.success) { await react(conn, m, '❌'); return reply(`❌ Scrape failed: ${result.error}`) }
+        await react(conn, m, '✅')
+        const title = result.title ? `*${result.title}*\n` : ''
+        const desc = result.meta?.description ? `_${result.meta.description.slice(0, 200)}_\n\n` : ''
+        const content = (result.text || result.content || '').slice(0, 2500)
+        return reply(`🌐 ${title}${url}\n${desc}${'─'.repeat(28)}\n\n${content}`)
+    }
+
+    // ── Sky Hosting deployment ─────────────────────────────────────────────────
+    if (intent === 'sky_deploy') {
+        await react(conn, m, '🚀')
+        const t = text.toLowerCase()
+
+        if (!process.env.SKY_HOSTING_API_KEY) {
+            return reply(`❌ Sky Hosting API key not configured.\nAsk the bot owner to set SKY_HOSTING_API_KEY.`)
+        }
+
+        // List projects
+        if (/\b(list|show|my)\b.{0,20}\b(projects?|deployments?|sites?)\b/.test(t) || /^sky.?host\s*$/.test(t)) {
+            const res = await listProjects()
+            if (!res.success) { await react(conn, m, '❌'); return reply(`❌ ${res.error}`) }
+            const projects = res.projects || []
+            if (!projects.length) return reply(`🚀 *Sky Hosting*\n\nNo projects yet.\n\nDeploy one with:\n_deploy https://github.com/user/repo to sky_`)
+            await react(conn, m, '✅')
+            const lines = projects.map((p, i) => `${i + 1}. *${p.name}* — ${p.id}\n   ${p.liveUrl || 'not live yet'}`)
+            return reply(`🚀 *Sky Hosting Projects*\n\n${lines.join('\n\n')}`)
+        }
+
+        // Deployment status by ID
+        const statusMatch = text.match(/\b(?:status|check|info|logs?)\b.{0,20}([a-f0-9-]{8,})/i)
+        if (statusMatch) {
+            const depId = statusMatch[1]
+            const res = await getDeployment(depId)
+            if (!res.success) { await react(conn, m, '❌'); return reply(`❌ ${res.error}`) }
+            const dep = res.deployment
+            const status = dep.status || 'unknown'
+            const emoji = { queued: '⏳', cloning: '📥', building: '🔨', live: '✅', failed: '❌' }[status] || '🔄'
+            await react(conn, m, '✅')
+            return reply(`${emoji} *Sky Deployment*\n\nID: ${depId}\nStatus: *${status.toUpperCase()}*${dep.liveUrl ? `\n🌐 URL: ${dep.liveUrl}` : ''}${dep.runtime ? `\nRuntime: ${dep.runtime}` : ''}`)
+        }
+
+        // Deploy a repo
+        const repoMatch = text.match(/https?:\/\/github\.com\/[^\s]+/)
+        if (!repoMatch) {
+            return reply(`🚀 *Sky Hosting*\n\n_Commands:_\n• Deploy: _deploy https://github.com/user/repo to sky_\n• List: _list sky projects_\n• Status: _sky status <deployment-id>_\n\nRequires: SKY_HOSTING_API_KEY set by owner.`)
+        }
+        const repoUrl = repoMatch[0].replace(/[)>\]"']+$/, '')
+        const nameMatch = text.match(/\b(?:named?|called?|as|project)\s+["']?([a-zA-Z0-9_-]+)["']?/i)
+        const projName = nameMatch?.[1] || ('bera-' + Date.now().toString(36))
+        const branchMatch = text.match(/\b(?:branch|from)\s+["']?([a-zA-Z0-9_/.-]+)["']?/i)
+        const branch = branchMatch?.[1] || 'main'
+
+        conn.sendMessage(m.chat, { text: `🚀 *Sky Hosting:* Starting deployment of \`${repoUrl}\`...` }).catch(() => {})
+
+        const res = await deployRepo({ name: projName, repoUrl, branch, conn, chat: m.chat })
+        if (!res.success) {
+            await react(conn, m, '❌')
+            let errMsg = `❌ *Sky Hosting Deployment Failed*\n\n${res.error || 'Unknown error'}`
+            if (res.logs) errMsg += `\n\n*Logs:*\n\`\`\`\n${res.logs.slice(0, 800)}\n\`\`\``
+            return reply(errMsg)
+        }
+        await react(conn, m, '✅')
+        return reply(`✅ *Sky Hosting — Deployed!*\n\n🌐 *Live URL:* ${res.liveUrl}\n📦 Project ID: ${res.projectId}\n🚀 Deployment ID: ${res.deploymentId}${res.runtime ? `\n⚙️ Runtime: ${res.runtime}` : ''}`)
     }
 
     if (intent === 'pterodactyl') {
@@ -1239,49 +1506,19 @@ Start immediately with the code — no lengthy intro.`
             '┃ I\'m Bera AI — your intelligent WhatsApp assistant.\n' +
             '┃ Here\'s a quick overview of what I can do:\n' +
             '┃\n' +
-            '┃ Just say *Bera* or *agent* + your request (no dot needed!)\n' +
-                        '┃\n' +
-                        '┃ 🎵 *Music* — agent find me [song name]\n' +
-                        '┃ 🎼 *Lyrics* — agent lyrics [song]\n' +
-                        '┃ 🌤️ *Weather* — agent weather in [city]\n' +
-                        '┃ 📖 *Wikipedia* — agent who is [person]\n' +
-                        '┃ 📚 *Dictionary* — agent define [word]\n' +
-                        '┃ 🎨 *AI Images* — agent generate image of [description]\n' +
-                        '┃ 👁️ *Vision* — send image + bera describe this\n' +
-                        '┃ 🌐 *Search* — agent search [query]\n' +
-                        '┃ 🌍 *Translate* — agent translate hello to swahili\n' +
-                        '┃ 📥 *YouTube* — agent youtube download [query/url]\n' +
-                        '┃ 📥 *TikTok* — agent download tiktok [url]\n' +
-                        '┃ 🔢 *Calculator* — agent calculate 25 * 4 + 10\n' +
-                        '┃ 🎲 *Fun* — agent joke / flip coin / roll dice\n' +
-                        '┃ 💬 *Quotes* — agent inspire me\n' +
-                        '┃ 🐙 *GitHub* — agent github user [username]\n' +
-                        '┃ 💻 *Shell* — agent run: [command]\n' +
-                        '┃ 📋 *PM2* — agent pm2 list / pm2 logs / pm2 restart\n' +
-                        '┃ 🖥️ *System* — agent system info\n' +
-                        '┃ 📦 *NPM* — agent install [package]\n' +
-                        '┃ 📁 *Files* — agent read file [filename]\n' +
-                        '┃ 🔗 *Group* — agent close/open this group\n' +
-                        '┃ 📸 *Group Icon* — quote image + agent change group icon\n' +
-                        '┃ 👤 *User Info* — agent get info on @bruce\n' +
-                        '┃ 📩 *Send to DM* — quote anything + agent send this to my DM\n' +
-                        '┃ 🔒 *Private Mode* — agent set to private (owner only)\n' +
-                        '┃ 🔓 *Public Mode* — agent set to public (everyone)\n' +
-                        '┃ 📢 *Post Status* — agent post this image to my status\n' +
-                        '┃               — quote text + agent send this text to status\n' +
-                        '┃ 🖥️ *Panel* — agent list servers / restart bot\n' +
-
-
-
-
-
-
-
-
-
-
-
-
+            '┃ 🎵 *Music* — play/find any song, lyrics, Spotify\n' +
+            '┃ 🎨 *AI Images* — generate images from descriptions\n' +
+            '┃ 👁️ *Vision* — analyze & describe images you send\n' +
+            '┃ 🌐 *Search* — Google, Wikipedia, weather, define words\n' +
+            '┃ 🌍 *Translate* — translate to/from any language\n' +
+            '┃ 📥 *Download* — YouTube, TikTok, Instagram, Twitter, Spotify\n' +
+            '┃ ⚽ *Sports* — live scores, predictions, league tables\n' +
+            '┃ 🛠️ *Tools* — remove BG, QR codes, screenshots, OCR\n' +
+            '┃ 📦 *Git/GitHub* — clone, push, create/delete repos\n' +
+            '┃ 💻 *Shell* — run terminal commands directly\n' +
+            '┃ 📁 *Files* — read, create, edit workspace files\n' +
+            '┃ 🖥️ *Panel* — control your Pterodactyl servers\n' +
+            '┃ 🤖 *AI Chat* — code, writing, math, anything\n' +
             '┃\n' +
             '┃ 📋 *Full command list:* Type *.menu*\n' +
             '╰══════════════════⊷'
@@ -1295,12 +1532,12 @@ Start immediately with the code — no lengthy intro.`
         const wantsPrivate = /private/i.test(text)
         const wantsPublic  = /public/i.test(text)
         if (!wantsPrivate && !wantsPublic) {
-            const cur = global.db?.data?.settings?.mode || 'public'
+            const cur = getToggle(global.db?.data || {}, 'publicMode') ? 'public' : 'private'
             return reply(`⚙️ *Bot Mode*\n\nCurrent: *${cur}*\n\nSay:\n• _"Bera set mode to private"_ — only you can use the bot\n• _"Bera set mode to public"_ — everyone can use the bot`)
         }
         if (!global.db.data.settings) global.db.data.settings = {}
         const newMode = wantsPrivate ? 'private' : 'public'
-        global.db.data.settings.mode = newMode
+        setToggle(global.db.data, 'publicMode', newMode === 'public')
         await global.db.write()
         const icon = newMode === 'private' ? '🔒' : '🌐'
         return reply(`${icon} *Bot mode set to ${newMode}!*\n\n${newMode === 'private' ? '🔒 Only you (owner) can now use the bot.' : '🌐 Everyone can now use the bot.'}`)
@@ -1316,8 +1553,8 @@ Start immediately with the code — no lengthy intro.`
             return reply(
                 '╭══〘 *📊 STATUS SETTINGS* 〙═⊷\n' +
                 '┃\n' +
-                '┃ 👁️ Auto View: *' + (s.autoStatusView ? 'ON ✅' : 'OFF ❌') + '*\n' +
-                '┃ ❤️  Auto Like: *' + (s.autoStatusLike ? 'ON ✅' : 'OFF ❌') + '*\n' +
+                '┃ 👁️ Auto View: *' + (getToggle(global.db.data, 'autoStatusView') ? 'ON ✅' : 'OFF ❌') + '*\n' +
+                '┃ ❤️  Auto Like: *' + (getToggle(global.db.data, 'autoStatusLike') ? 'ON ✅' : 'OFF ❌') + '*\n' +
                 '┃\n' +
                 '┃ Say:\n' +
                 '┃ • _"Bera enable auto status view"_\n' +
@@ -1328,7 +1565,7 @@ Start immediately with the code — no lengthy intro.`
         }
         const wantsOn  = /on|enable|activate/i.test(text) || intent === 'auto_status_view_on'
         const wantsOff = /off|disable|deactivate/i.test(text) || intent === 'auto_status_view_off'
-        s.autoStatusView = wantsOff ? false : (wantsOn ? true : !s.autoStatusView)
+        setToggle(global.db.data, 'autoStatusView', wantsOff ? false : (wantsOn ? true : !getToggle(global.db.data, 'autoStatusView')))
         await global.db.write()
         return reply(`👁️ *Auto Status View: ${s.autoStatusView ? 'ON ✅' : 'OFF ❌'}*\n\nBera will ${s.autoStatusView ? 'now automatically view' : 'no longer view'} all status updates.`)
     }
@@ -1341,7 +1578,7 @@ Start immediately with the code — no lengthy intro.`
         const s = global.db.data.settings
         const wantsOn  = /on|enable|activate/i.test(text) || intent === 'auto_status_like_on'
         const wantsOff = /off|disable|deactivate/i.test(text) || intent === 'auto_status_like_off'
-        s.autoStatusLike = wantsOff ? false : (wantsOn ? true : !s.autoStatusLike)
+        setToggle(global.db.data, 'autoStatusLike', wantsOff ? false : (wantsOn ? true : !getToggle(global.db.data, 'autoStatusLike')))
         await global.db.write()
         return reply(`❤️ *Auto Status Like: ${s.autoStatusLike ? 'ON ✅' : 'OFF ❌'}*\n\nBera will ${s.autoStatusLike ? 'now automatically react to' : 'no longer react to'} status updates.`)
     }
@@ -1691,9 +1928,15 @@ Start immediately with the code — no lengthy intro.`
                 await react(conn, m, '🎵')
                 const q = p.query || text
                 const res = await searchAndDownload(q)
-                if (!res.success) { await react(conn, m, '❌'); return reply(`❌ Couldn't find: ${q}`) }
+                if (!res.success) { await react(conn, m, '❌'); return reply(res.stage === 'download' ? `🎵 Found it, but the audio download failed — the music service glitched. Try again in a moment.` : `❌ Couldn't find: ${q}`) }
+                const audioUrl = typeof res.audioUrl === 'string' ? res.audioUrl : ''
+                const audioBuf = Buffer.isBuffer(res.audioBuffer) ? res.audioBuffer : null
+                if (!audioBuf && !/^https?:\/\//i.test(audioUrl)) {
+                    await react(conn, m, '❌')
+                    return reply('❌ The music service returned no playable audio. Please try again later.')
+                }
                 await react(conn, m, '✅')
-                await conn.sendMessage(m.chat, { audio: { url: res.audioUrl }, mimetype: 'audio/mp4', ptt: false, fileName: `${res.title}.mp3` }, { quoted: m })
+                await sendAudioMessage(conn, m.chat, audioBuf || audioUrl, { mimetype: 'audio/mpeg', fileName: `${res.title}.mp3`, quoted: m })
                 return conn.sendMessage(m.chat, { text: `🎵 *${res.title}*${res.channel ? '\n👤 ' + res.channel : ''}` })
             }
             case 'lyrics': {
@@ -1825,7 +2068,7 @@ Start immediately with the code — no lengthy intro.`
                 if (!isOwner) return reply(`❌ Owner only.`)
                 if (!global.db.data.settings) global.db.data.settings = {}
                 const mode = p.mode || ((/private/i.test(text)) ? 'private' : 'public')
-                global.db.data.settings.mode = mode
+                setToggle(global.db.data, 'publicMode', mode === 'public')
                 await global.db.write()
                 return reply(`${mode === 'private' ? '🔒' : '🌐'} *Bot mode set to ${mode}!*\n${mode === 'private' ? 'Only you can use the bot now.' : 'Everyone can use the bot now.'}`)
             }
@@ -1833,7 +2076,7 @@ Start immediately with the code — no lengthy intro.`
                 if (!isOwner) return reply(`❌ Owner only.`)
                 if (!global.db.data.settings) global.db.data.settings = {}
                 const on = p.state === 'on'
-                global.db.data.settings.autoStatusView = on
+                setToggle(global.db.data, 'autoStatusView', on)
                 await global.db.write()
                 return reply(`👁️ *Auto Status View: ${on ? 'ON ✅' : 'OFF ❌'}*`)
             }
@@ -1841,7 +2084,7 @@ Start immediately with the code — no lengthy intro.`
                 if (!isOwner) return reply(`❌ Owner only.`)
                 if (!global.db.data.settings) global.db.data.settings = {}
                 const on = p.state === 'on'
-                global.db.data.settings.autoStatusLike = on
+                setToggle(global.db.data, 'autoStatusLike', on)
                 await global.db.write()
                 return reply(`❤️ *Auto Status Like: ${on ? 'ON ✅' : 'OFF ❌'}*`)
             }
@@ -1952,6 +2195,12 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, isOwner }
     //        .agent delete the directory my-app
     //        .agent scaffold a fullstack stopwatch in react
     if (command === 'agent') {
+        if (/^project(?:\s|$)/i.test(String(text || '').trim())) {
+            const support = require('../Library/actions/project-support')
+            return support.handleCommand(String(text).trim().replace(/^project\b/i, '').trim(), {
+                m, conn, sender, chat: m.chat, isOwner, reply, prefix
+            })
+        }
         if (!text) return reply(
             `🤖 *Bera Agent* — full autonomous mode\n\n` +
             `I can scaffold projects, write files, run shell commands, manage GitHub, and more.\n\n` +
@@ -1964,12 +2213,28 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, isOwner }
             `• ${prefix}agent what's 2-6\n\n` +
             `Files go to *./workspace/*. I work step by step until done.`
         )
-        // Route known bot/group intents through handleAction — only send
-        // actual coding/dev tasks to the autonomous coding agent.
-        const { detectIntent } = require('../Library/router')
-        const agentIntent = detectIntent(text)
-        if (agentIntent && agentIntent !== 'chat') {
-            return handleAction(m, conn, reply, text, nickSender, null)
+        const projectBuild = require('../Library/actions/project-build')
+        if (projectBuild.looksLikeProjectRevision(text, sender)) {
+            try {
+                await react(conn, m, '✏️')
+                const result = await projectBuild.runProjectRevision(text, { userId: sender, conn, chat: m.chat, message: m })
+                await react(conn, m, result.success ? '✅' : '⚠️')
+                return result
+            } catch (e) {
+                await react(conn, m, '❌')
+                return reply(`❌ Project revision failed: ${e.message}`)
+            }
+        }
+        if (projectBuild.looksLikeProjectBuild(text)) {
+            try {
+                await react(conn, m, '🏗️')
+                const result = await projectBuild.runProjectBuild(text, { userId: sender, conn, chat: m.chat, message: m })
+                await react(conn, m, result.success ? '✅' : '⚠️')
+                return result
+            } catch (e) {
+                await react(conn, m, '❌')
+                return reply(`❌ Project build failed: ${e.message}`)
+            }
         }
         try {
             await conn.sendMessage(m.chat, { react: { text: '🤔', key: m.key } })
@@ -2083,12 +2348,9 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, isOwner }
         )
     }
 
-    if (command === 'setghtoken') {
-        if (!isOwner) return reply(`⛔ Owner only.`)
-        if (!text) return reply(`Usage: ${prefix}setghtoken <github_personal_access_token>`)
-        process.env.GITHUB_TOKEN = text.trim()
-        return reply(`✅ GitHub token set.`)
-    }
+    // NOTE: 'setghtoken' is deliberately NOT handled here — Plugins/github.js
+    // owns it (validates the token against GitHub, DM-only). This file used
+    // to shadow it with an unvalidated, group-usable version.
 
     if (command === 'transcribe' || command === 'listen') {
         return handleAction(m, conn, reply, 'transcribe this voice note', sender, null)
@@ -2146,8 +2408,630 @@ handle.before = async (m, { conn, reply, prefix }) => {
     }
 }
 
-handle.command = ['bera', 'agent', 'chatbot', 'beraclone', 'workspace', 'setghtoken', 'tagreply', 'transcribe', 'listen', 'beratrigger', 'beratrig', 'beralisten']
-handle.tags = ['ai']
+// ── .remember / .recall / .forget — AI memory management ─────────────────────
+const _handleMemoryCmd = async (command, text, sender, reply, prefix) => {
+    const { getMemory, setMemory, deleteMemory } = require('../Library/actions/beraai')
+    if (command === 'remember') {
+        if (!text) return reply(`❌ Usage: ${prefix}remember <fact>\nExample: ${prefix}remember My name is Bera and I love coding`)
+        setMemory(sender, text.slice(0, 300))
+        return reply(`✅ *Remembered!*\n\n_"${text.slice(0, 100)}${text.length > 100 ? '...' : ''}"_\n\nBera AI will use this context in future conversations.`)
+    }
+    if (command === 'recall' || command === 'memories') {
+        const mem = getMemory(sender)
+        if (!Object.keys(mem).length) return reply(`📭 No memories saved yet.\nUse ${prefix}remember <fact> to save context.`)
+        const lines = Object.entries(mem).map(([k, v], i) => `${i + 1}. *${k}:* ${v}`).join('\n')
+        return reply(`╭══〘 *🧠 BERA AI MEMORY* 〙═⊷\n${lines}\n╰══════════════════⊷\n_${Object.keys(mem).length} memory entries_`)
+    }
+    if (command === 'forget' || command === 'deletememory') {
+        if (!text) {
+            // Clear all memories
+            deleteMemory(sender)
+            return reply(`🗑️ All memories cleared. Bera AI starts fresh.`)
+        }
+        deleteMemory(sender, text.trim())
+        return reply(`✅ Memory entry cleared.`)
+    }
+}
 
-module.exports = handle
+// Patch handle to include memory commands
+const _origHandle = handle
+const handleWrapper = async (m, ctx) => {
+    const { command, text, sender, reply, prefix } = ctx
+    if (['remember', 'recall', 'memories', 'forget', 'deletememory'].includes(command)) {
+        try {
+            const r = await _handleMemoryCmd(command, text, sender, reply, prefix)
+            return r
+        } catch (e) {
+            return reply(`❌ Memory error: ${e.message}`)
+        }
+    }
+    if (command === 'berahistory') {
+        try {
+            const hist = global.db?.data?.users?.[sender]?.nickHistory || []
+            if (!hist.length) return reply(`📭 No conversation history.\nStart chatting with ${prefix}bera <message>`)
+            const lines = hist.slice(-10).map((h, i) => `${h.role === 'user' ? '👤' : '🤖'} ${h.content.slice(0, 80)}${h.content.length > 80 ? '…' : ''}`)
+            return reply(
+                `╭══〘 *📜 BERA HISTORY* 〙═⊷\n` +
+                `_Last ${Math.min(hist.length, 10)} messages:_\n\n` +
+                lines.join('\n\n') + '\n' +
+                `╰══════════════════⊷`
+            )
+        } catch { return reply(`❌ Could not load history.`) }
+    }
+    if (command === 'apidocs') {
+        const apiName = text?.trim()
+        if (!apiName) return reply(`❌ Usage: ${prefix}apidocs <api-name>\nExamples:\n• ${prefix}apidocs OpenAI\n• ${prefix}apidocs Stripe\n• ${prefix}apidocs GitHub REST`)
+        const { generateAdvancedReply } = require('../Library/actions/beraai')
+        ctx.conn.sendMessage(m.chat, { react: { text: '📖', key: m.key } }).catch(() => {})
+        const prompt = `Generate comprehensive API documentation for: "${apiName}"\n\nInclude:\n1. Overview & what it does\n2. Authentication (how to get API key, token setup)\n3. Base URL and rate limits\n4. Top 5 most-used endpoints with:\n   - Method + path\n   - Request parameters (table format)\n   - Response format (JSON example)\n   - Code example in JavaScript/Node.js\n5. Error codes and handling\n6. Useful links (official docs, SDKs)\n\nBe specific, complete, and production-ready.`
+        const result = await generateAdvancedReply(prompt, sender, ctx.conn, m)
+        ctx.conn.sendMessage(m.chat, { react: { text: '✅', key: m.key } }).catch(() => {})
+        return reply(result.reply || '❌ Could not generate docs.')
+    }
+    if (command === 'cron') {
+        if (!ctx.isOwner) return reply(`⛔ Owner only.`)
+        const { addCronJob, cancelCronJob, listCronJobs } = require('../Library/actions/scheduler')
+        const parts = (text || '').trim().split(/\s+/)
+        const sub = parts[0]?.toLowerCase()
+
+        if (sub === 'list' || sub === 'ls') {
+            const jobs = listCronJobs()
+            if (!jobs.length) return reply(`📭 No active cron jobs.\nUse ${prefix}cron add <expr> <message> to create one.`)
+            return reply(`╭══〘 *📅 CRON JOBS* 〙═⊷\n${jobs.map(j => `┃ #${j.id} [${j.expression}]\n┃   ${j.description}`).join('\n')}\n╰══════════════════⊷`)
+        }
+        if (sub === 'cancel' || sub === 'rm' || sub === 'remove') {
+            const id = parseInt(parts[1])
+            if (!id) return reply(`❌ Usage: ${prefix}cron cancel <id>`)
+            const r = cancelCronJob(id)
+            return reply(r.success ? `✅ Cron job #${id} cancelled.` : `❌ ${r.error}`)
+        }
+        if (sub === 'add') {
+            // .cron add 0 9 * * * Good morning!
+            const expr = parts.slice(1, 6).join(' ')
+            const msg = parts.slice(6).join(' ') || 'Scheduled reminder'
+            const r = addCronJob(expr, msg, m.chat, async () => {
+                try { await ctx.conn.sendMessage(m.chat, { text: `⏰ *Cron:* ${msg}` }) } catch {}
+            })
+            return reply(r.success
+                ? `✅ Cron job #${r.id} created!\n📅 Expression: \`${expr}\`\n📝 Message: ${msg}`
+                : `❌ ${r.error}`)
+        }
+        return reply(
+            `❌ Usage:\n` +
+            `• ${prefix}cron add <expr> <message> — schedule a job\n` +
+            `• ${prefix}cron list — list all jobs\n` +
+            `• ${prefix}cron cancel <id> — cancel a job\n\n` +
+            `Cron expression format: min hour day month weekday\n` +
+            `Example: ${prefix}cron add 0 9 * * * Good morning!`
+        )
+    }
+
+    // ── scaffold ──────────────────────────────────────────────────────────────
+    if (command === 'scaffold' || command === 'create' || command === 'init') {
+        if (!ctx.isOwner) return reply(`⛔ Owner only.`)
+        const parts = (text || '').trim().split(/\s+/)
+        const type  = parts[0]?.toLowerCase()
+        const name  = parts.slice(1).join('-') || type
+
+        if (!type) {
+            return reply(
+                `╭══〘 *🏗️ SCAFFOLD* 〙═⊷\n` +
+                `\n` +
+                `Usage: ${prefix}scaffold <type> <name>\n\n` +
+                `Types:\n` +
+                `• *react* — React 18 + Vite + TailwindCSS\n` +
+                `• *next* — Next.js 14 App Router\n` +
+                `• *express* — Express 5 REST API\n` +
+                `• *fastapi* — Python FastAPI\n` +
+                `• *fullstack* — React + Express monorepo\n` +
+                `• *discord* — Discord.js v14 bot\n` +
+                `• *telegram* — Telegraf.js bot\n` +
+                `• *electron* — Electron desktop app\n` +
+                `• *cli* — Node.js CLI tool\n` +
+                `• *flask* — Python Flask API\n\n` +
+                `Example: ${prefix}scaffold express todo-api\n` +
+                `╰══════════════════⊷`
+            )
+        }
+
+        await reply(`⏳ *Scaffolding ${type} project:* \`${name}\`...`)
+        ctx.conn.sendMessage(m.chat, { react: { text: '🏗️', key: m.key } }).catch(() => {})
+
+        const { executeToolCall } = require('../Library/actions/beraai')
+        const result = await executeToolCall({ tool: 'scaffold', type, name }, sender, ctx.conn, m)
+
+        ctx.conn.sendMessage(m.chat, { react: { text: '✅', key: m.key } }).catch(() => {})
+        return reply(result)
+    }
+
+    // ── newrepo ───────────────────────────────────────────────────────────────
+    if (command === 'newrepo' || command === 'createrepo') {
+        if (!ctx.isOwner) return reply(`⛔ Owner only.`)
+        const parts  = (text || '').trim().split(/\s+/)
+        const name   = parts[0]
+        const isPriv = parts.includes('--private') || parts.includes('-p')
+        const desc   = parts.filter(p => !p.startsWith('-')).slice(1).join(' ')
+
+        if (!name) return reply(`❌ Usage: ${prefix}newrepo <repo-name> [description] [--private]`)
+
+        await reply(`⏳ Creating GitHub repo: *${name}*...`)
+        ctx.conn.sendMessage(m.chat, { react: { text: '📁', key: m.key } }).catch(() => {})
+
+        const { executeToolCall } = require('../Library/actions/beraai')
+        const result = await executeToolCall({ tool: 'create_repo', name, description: desc, private: isPriv }, sender, ctx.conn, m)
+
+        ctx.conn.sendMessage(m.chat, { react: { text: '✅', key: m.key } }).catch(() => {})
+        return reply(result)
+    }
+
+    // ── gitpush ───────────────────────────────────────────────────────────────
+    if (command === 'gitpush' || command === 'pushrepo') {
+        if (!ctx.isOwner) return reply(`⛔ Owner only.`)
+        // .gitpush <folder> <username/repo> [message]
+        const parts   = (text || '').trim().split(/\s+/)
+        const folder  = parts[0]
+        const repo    = parts[1]
+        const message = parts.slice(2).join(' ') || 'feat: update via Bera Agent'
+
+        if (!folder || !repo) return reply(
+            `❌ Usage: ${prefix}gitpush <folder> <username/repo> [commit message]\n\n` +
+            `Example: ${prefix}gitpush workspace/my-app john/my-app initial commit`
+        )
+
+        await reply(`⏳ Pushing \`${folder}\` → \`${repo}\`...`)
+        ctx.conn.sendMessage(m.chat, { react: { text: '🚀', key: m.key } }).catch(() => {})
+
+        const { executeToolCall } = require('../Library/actions/beraai')
+        const result = await executeToolCall({ tool: 'git_push_folder', folder, repo, message }, sender, ctx.conn, m)
+
+        ctx.conn.sendMessage(m.chat, { react: { text: result.includes('✅') ? '✅' : '❌', key: m.key } }).catch(() => {})
+        return reply(result)
+    }
+
+    // ── pm2list ───────────────────────────────────────────────────────────────
+    if (command === 'pm2list' || command === 'pm2ls' || command === 'processes') {
+        if (!ctx.isOwner) return reply(`⛔ Owner only.`)
+        ctx.conn.sendMessage(m.chat, { react: { text: '📊', key: m.key } }).catch(() => {})
+        const { executeToolCall } = require('../Library/actions/beraai')
+        const result = await executeToolCall({ tool: 'pm2_manage', action: 'list' }, sender, ctx.conn, m)
+        return reply(result)
+    }
+
+    // ── pm2start ──────────────────────────────────────────────────────────────
+    if (command === 'pm2start' || command === 'startapp') {
+        if (!ctx.isOwner) return reply(`⛔ Owner only.`)
+        const parts = (text || '').trim().split(/\s+/)
+        const name  = parts[0]
+        const file  = parts.slice(1).join(' ')
+
+        if (!name || !file) return reply(
+            `❌ Usage: ${prefix}pm2start <name> <file>\n\n` +
+            `Example: ${prefix}pm2start my-api workspace/my-api/index.js`
+        )
+
+        await reply(`⏳ Starting \`${name}\` with PM2...`)
+        ctx.conn.sendMessage(m.chat, { react: { text: '▶️', key: m.key } }).catch(() => {})
+
+        const { executeToolCall } = require('../Library/actions/beraai')
+        const result = await executeToolCall({ tool: 'pm2_manage', action: 'start', name, file }, sender, ctx.conn, m)
+
+        ctx.conn.sendMessage(m.chat, { react: { text: result.includes('✅') ? '✅' : '❌', key: m.key } }).catch(() => {})
+        return reply(result)
+    }
+
+    // ── pm2stop ───────────────────────────────────────────────────────────────
+    if (command === 'pm2stop' || command === 'stopapp') {
+        if (!ctx.isOwner) return reply(`⛔ Owner only.`)
+        const name = (text || '').trim()
+        if (!name) return reply(`❌ Usage: ${prefix}pm2stop <name>`)
+        const { executeToolCall } = require('../Library/actions/beraai')
+        const result = await executeToolCall({ tool: 'pm2_manage', action: 'stop', name }, sender, ctx.conn, m)
+        return reply(result)
+    }
+
+    // ── pm2logs ───────────────────────────────────────────────────────────────
+    if (command === 'pm2logs' || command === 'applogs') {
+        if (!ctx.isOwner) return reply(`⛔ Owner only.`)
+        const parts = (text || '').trim().split(/\s+/)
+        const name  = parts[0]
+        const lines = parseInt(parts[1]) || 30
+        if (!name) return reply(`❌ Usage: ${prefix}pm2logs <name> [lines]\nExample: ${prefix}pm2logs my-api 50`)
+        ctx.conn.sendMessage(m.chat, { react: { text: '📋', key: m.key } }).catch(() => {})
+        const { executeToolCall } = require('../Library/actions/beraai')
+        const result = await executeToolCall({ tool: 'pm2_manage', action: 'logs', name, lines }, sender, ctx.conn, m)
+        return reply(result)
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    //  .replit — full Replit-like environment on WhatsApp
+    //  Sub-commands: new, list, run, stop, restart, logs, install, uninstall,
+    //                env, tree, info, delete, git, deploy, search, templates
+    // ══════════════════════════════════════════════════════════════════════
+    if (command === 'replit' || command === 'rpl') {
+        if (!isOwner) return reply('⛔ Owner only — the Replit environment runs code and shell commands on the host.')
+        const R = require('../Library/actions/replit')
+        const args  = (text || '').trim().split(/\s+/)
+        const sub   = (args[0] || '').toLowerCase()
+        const react = (emoji) => conn.sendMessage(m.chat, { react: { text: emoji, key: m.key } }).catch(() => {})
+
+        // ── help / no sub-command ────────────────────────────────────────
+        if (!sub || sub === 'help') {
+            return reply(
+                `🖥️ *Bera Replit — Cloud Dev on WhatsApp*\n\n` +
+                `*Projects:*\n` +
+                `• ${prefix}replit new <template> <name> — scaffold project\n` +
+                `• ${prefix}replit list — your projects\n` +
+                `• ${prefix}replit info <name> — project details\n` +
+                `• ${prefix}replit delete <name> — delete project\n\n` +
+                `*Run & Logs:*\n` +
+                `• ${prefix}replit run <name> — start with PM2\n` +
+                `• ${prefix}replit stop <name> — stop process\n` +
+                `• ${prefix}replit restart <name> — restart\n` +
+                `• ${prefix}replit logs <name> [lines] — view logs\n` +
+                `• ${prefix}replit ps — running processes\n\n` +
+                `*Packages:*\n` +
+                `• ${prefix}replit install <pkgs> [project] — npm/pip install\n` +
+                `• ${prefix}replit uninstall <pkgs> [project] — remove\n` +
+                `• ${prefix}replit search <query> — search npm packages\n\n` +
+                `*Env / Secrets:*\n` +
+                `• ${prefix}replit env <project> set KEY=value\n` +
+                `• ${prefix}replit env <project> list\n` +
+                `• ${prefix}replit env <project> del KEY\n\n` +
+                `*Files:*\n` +
+                `• ${prefix}replit tree [project] — file tree\n` +
+                `• ${prefix}replit grep <project> <pattern> — search in files\n\n` +
+                `*Git:*\n` +
+                `• ${prefix}replit git <project> init|status|diff|pull\n` +
+                `• ${prefix}replit git <project> branch [name]\n\n` +
+                `*Deploy:*\n` +
+                `• ${prefix}replit deploy <name> — deployment guide\n\n` +
+                `• ${prefix}replit templates — list all ${Object.keys(R.TEMPLATES).length} templates\n` +
+                `\n_Use ${prefix}shell for interactive terminal_`
+            )
+        }
+
+        // ── templates ────────────────────────────────────────────────────
+        if (sub === 'templates' || sub === 'tpl') {
+            return reply(R.listTemplates())
+        }
+
+        // ── list projects ────────────────────────────────────────────────
+        if (sub === 'list' || sub === 'ls' || sub === 'projects') {
+            const projects = R.getProjectList(sender)
+            if (!projects.length) return reply(`📂 No projects yet.\n\nCreate one: ${prefix}replit new express-api my-first-api`)
+            const lines = projects.map((p, i) => `${i+1}. *${p.name}* (${p.lang})`)
+            return reply(`📂 *Your Projects (${projects.length})*\n\n${lines.join('\n')}\n\n_${prefix}replit info <name> for details_`)
+        }
+
+        // ── new project ──────────────────────────────────────────────────
+        if (sub === 'new' || sub === 'create' || sub === 'init') {
+            const template    = args[1] || 'express-api'
+            const projectName = args[2] || args[1] || `project-${Date.now().toString(36)}`
+
+            if (!args[1]) return reply(
+                `❌ Usage: ${prefix}replit new <template> <name>\n\n` +
+                `Example: ${prefix}replit new express-api my-backend\n\n` +
+                `Templates: ${Object.keys(R.TEMPLATES).join(', ')}`
+            )
+
+            await react('⏳')
+            await reply(`🏗️ Scaffolding *${projectName}* from template *${template}*...\n_(installing dependencies, this may take 30–60s)_`)
+
+            const result = await R.createProject(sender, projectName, template)
+            if (!result.success) {
+                await react('❌')
+                return reply(`❌ *Failed:* ${result.error}`)
+            }
+
+            await react('✅')
+            return reply(
+                `✅ *Project Created!*\n\n` +
+                `📁 *${result.name}*\n` +
+                `🧩 Template: ${result.template}\n` +
+                `🔧 Language: ${result.lang}\n` +
+                (result.port ? `🌐 Port: ${result.port}\n` : '') +
+                `📄 Main: ${result.main}\n\n` +
+                `*Files:*\n${result.files.map(f => `  📄 ${f}`).join('\n')}\n\n` +
+                (result.install ? `${result.install}\n\n` : '') +
+                `*Next steps:*\n` +
+                `• ${prefix}replit run ${result.name} — start it\n` +
+                `• ${prefix}replit tree ${result.name} — view files\n` +
+                `• ${prefix}replit env ${result.name} set KEY=value — add secrets`
+            )
+        }
+
+        // ── run / start ───────────────────────────────────────────────────
+        if (sub === 'run' || sub === 'start') {
+            const name = args[1]
+            if (!name) return reply(`❌ Usage: ${prefix}replit run <project-name>`)
+            await react('▶️')
+            const result = await R.startProject(sender, name)
+            if (!result.success) {
+                await react('❌')
+                return reply(`❌ *Start failed:*\n\n${result.output || result.error}`)
+            }
+            await react('✅')
+            return reply(
+                `▶️ *${name} started!*\n\n` +
+                `${result.output}\n\n` +
+                (result.port ? `🌐 Port: ${result.port}\n` : '') +
+                `\n• ${prefix}replit logs ${name} — view logs\n` +
+                `• ${prefix}replit stop ${name} — stop it`
+            )
+        }
+
+        // ── stop ──────────────────────────────────────────────────────────
+        if (sub === 'stop') {
+            const name = args[1]
+            if (!name) return reply(`❌ Usage: ${prefix}replit stop <project-name>`)
+            await react('⏹️')
+            const result = await R.stopProject(sender, name)
+            return reply(result.success ? `⏹️ *${name}* stopped.` : `⚠️ ${result.output}`)
+        }
+
+        // ── restart ───────────────────────────────────────────────────────
+        if (sub === 'restart') {
+            const name = args[1]
+            if (!name) return reply(`❌ Usage: ${prefix}replit restart <project-name>`)
+            await react('🔄')
+            const result = await R.restartProject(sender, name)
+            return reply(result.success ? `🔄 *${name}* restarted.` : `⚠️ ${result.output}`)
+        }
+
+        // ── logs ──────────────────────────────────────────────────────────
+        if (sub === 'logs' || sub === 'log') {
+            const name  = args[1]
+            const lines = parseInt(args[2]) || 40
+            if (!name) return reply(`❌ Usage: ${prefix}replit logs <project-name> [lines]`)
+            await react('📋')
+            const result = await R.getProjectLogs(sender, name, lines)
+            return reply(`📋 *Logs: ${name}* (last ${lines} lines)\n\n\`\`\`\n${result.output}\n\`\`\``)
+        }
+
+        // ── ps / running processes ─────────────────────────────────────────
+        if (sub === 'ps' || sub === 'processes') {
+            await react('⚙️')
+            const list = await R.listRunningProjects(sender)
+            if (!list.length) return reply(`⚙️ No running processes.\n\nStart one: ${prefix}replit run <project-name>`)
+            const lines = list.map(p =>
+                `${p.status === 'online' ? '🟢' : '🔴'} *${p.name}*  ${p.status}  CPU: ${p.cpu}  RAM: ${p.memory}  Restarts: ${p.restarts}`
+            )
+            return reply(`⚙️ *Running Processes*\n\n${lines.join('\n')}`)
+        }
+
+        // ── install packages ──────────────────────────────────────────────
+        if (sub === 'install' || sub === 'add') {
+            const pkgs    = args.slice(1).filter(a => !a.startsWith('-'))
+            const project = args.find(a => a.startsWith('--project='))?.replace('--project=','')
+            if (!pkgs.length) return reply(`❌ Usage: ${prefix}replit install <package> [package2...]\nExample: ${prefix}replit install express axios cors`)
+            await react('📦')
+            await reply(`📦 Installing *${pkgs.join(', ')}*...`)
+            const result = await R.installPackages(sender, pkgs, project)
+            await react(result.success ? '✅' : '⚠️')
+            return reply(`${result.success ? '✅' : '⚠️'} *${result.manager} install*\n\n\`\`\`\n${result.output}\n\`\`\``)
+        }
+
+        // ── uninstall packages ────────────────────────────────────────────
+        if (sub === 'uninstall' || sub === 'remove' || sub === 'rm') {
+            const pkgs = args.slice(1)
+            if (!pkgs.length) return reply(`❌ Usage: ${prefix}replit uninstall <package>`)
+            await react('🗑️')
+            const result = await R.uninstallPackages(sender, pkgs)
+            return reply(`${result.success ? '✅' : '⚠️'} *uninstall*\n\n${result.output}`)
+        }
+
+        // ── env vars ──────────────────────────────────────────────────────
+        if (sub === 'env' || sub === 'secret' || sub === 'secrets') {
+            const project = args[1]
+            const action  = (args[2] || '').toLowerCase()
+
+            if (!project || !action) return reply(
+                `❌ Usage:\n` +
+                `• ${prefix}replit env <project> set KEY=value\n` +
+                `• ${prefix}replit env <project> list\n` +
+                `• ${prefix}replit env <project> del KEY`
+            )
+
+            if (action === 'list' || action === 'ls') {
+                const result = R.getEnvVars(sender, project)
+                return reply(result.output)
+            }
+
+            if (action === 'del' || action === 'delete' || action === 'remove') {
+                const key = args[3]
+                if (!key) return reply(`❌ Usage: ${prefix}replit env <project> del <KEY>`)
+                const result = R.deleteEnvVar(sender, project, key)
+                return reply(result.output)
+            }
+
+            if (action === 'set' || action === 'add') {
+                // Support: .replit env myapp set KEY=value OR .replit env myapp set KEY value
+                let rawKv = args.slice(3).join(' ')
+                if (!rawKv) return reply(`❌ Usage: ${prefix}replit env <project> set KEY=value`)
+                const eqIdx = rawKv.indexOf('=')
+                if (eqIdx < 1) return reply(`❌ Format: KEY=value`)
+                const key   = rawKv.slice(0, eqIdx).trim()
+                const value = rawKv.slice(eqIdx + 1).trim()
+                const result = R.setEnvVar(sender, project, key, value)
+                return reply(`${result.success ? '✅' : '❌'} ${result.output}`)
+            }
+
+            return reply(`❌ Unknown env action '${action}'. Use: set, list, del`)
+        }
+
+        // ── file tree ──────────────────────────────────────────────────────
+        if (sub === 'tree' || sub === 'files') {
+            const project = args[1]
+            await react('📁')
+            const result = await R.getFileTree(sender, project)
+            return reply(result.output)
+        }
+
+        // ── grep / search in files ─────────────────────────────────────────
+        if (sub === 'grep' || sub === 'find') {
+            const project = args[1]
+            const pattern = args.slice(2).join(' ')
+            if (!project || !pattern) return reply(`❌ Usage: ${prefix}replit grep <project> <pattern>`)
+            const result = await R.searchInFiles(sender, project, pattern)
+            return reply(result.output)
+        }
+
+        // ── project info ───────────────────────────────────────────────────
+        if (sub === 'info') {
+            const name = args[1]
+            if (!name) return reply(`❌ Usage: ${prefix}replit info <project-name>`)
+            const result = R.getProjectInfo(sender, name)
+            if (!result.success) return reply(`❌ ${result.error}`)
+            return reply(
+                `📦 *Project: ${result.name}*\n\n` +
+                `🧩 Template: ${result.template || 'unknown'}\n` +
+                `🔧 Language: ${result.lang}\n` +
+                `📄 Main: ${result.main}\n` +
+                (result.port ? `🌐 Port: ${result.port}\n` : '') +
+                `💾 Size: ${result.size}\n` +
+                `📅 Created: ${result.created}\n` +
+                `🔀 Git: ${result.hasGit ? '✅ initialized' : '❌ not initialized'}\n` +
+                `🔑 Env: ${result.hasEnv ? '✅ .env exists' : '❌ no .env'}\n\n` +
+                `*Files:*\n${result.files.slice(0,12).map(f => `  📄 ${f}`).join('\n')}` +
+                (result.files.length > 12 ? `\n  ...+${result.files.length - 12} more` : '') +
+                `\n\nPath: \`${result.dir}\``
+            )
+        }
+
+        // ── delete project ─────────────────────────────────────────────────
+        if (sub === 'delete' || sub === 'del' || sub === 'remove') {
+            const name = args[1]
+            if (!name) return reply(`❌ Usage: ${prefix}replit delete <project-name>`)
+            await react('🗑️')
+            const result = await R.deleteProject(sender, name)
+            await react(result.success ? '✅' : '❌')
+            return reply(result.output || result.error)
+        }
+
+        // ── git operations ─────────────────────────────────────────────────
+        if (sub === 'git') {
+            const project = args[1]
+            const action  = (args[2] || 'status').toLowerCase()
+            if (!project) return reply(`❌ Usage: ${prefix}replit git <project> <init|status|diff|pull|branch>`)
+            await react('🔀')
+            let result
+            if (action === 'init')   result = await R.gitInit(sender, project)
+            else if (action === 'status') result = await R.gitStatus(sender, project)
+            else if (action === 'diff')   result = await R.gitDiff(sender, project)
+            else if (action === 'pull')   result = await R.gitPull(sender, project)
+            else if (action === 'branch') result = await R.gitBranch(sender, project, args[3])
+            else return reply(`❌ Unknown git action '${action}'. Use: init, status, diff, pull, branch`)
+            await react(result.success ? '✅' : '❌')
+            return reply(`\`\`\`\n${result.output || result.error}\n\`\`\``)
+        }
+
+        // ── deploy ─────────────────────────────────────────────────────────
+        if (sub === 'deploy') {
+            const name = args[1]
+            if (!name) return reply(`❌ Usage: ${prefix}replit deploy <project-name>`)
+            await react('🚀')
+            const result = await R.deployInfo(sender, name)
+            return reply(result.output)
+        }
+
+        // ── search npm/pypi ────────────────────────────────────────────────
+        if (sub === 'search' || sub === 'pkg') {
+            const query   = args.slice(1).join(' ')
+            const isPypi  = args.includes('--python') || args.includes('--pip')
+            if (!query) return reply(`❌ Usage: ${prefix}replit search <query> [--python]\nExample: ${prefix}replit search web scraper`)
+            await react('🔍')
+            const result = isPypi ? await R.searchPypi(query) : await R.searchNpm(query)
+            return reply(result.output)
+        }
+
+        return reply(`❓ Unknown sub-command '${sub}'. Type *${prefix}replit* for help.`)
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    //  .shell / .term — interactive persistent terminal session
+    //  Every message runs in the user's own persistent working directory
+    // ══════════════════════════════════════════════════════════════════════
+    if (command === 'shell' || command === 'term' || command === 'terminal') {
+        const SM   = require('../Library/lib/sessionManager')
+        const react = (emoji) => conn.sendMessage(m.chat, { react: { text: emoji, key: m.key } }).catch(() => {})
+
+        if (!text || text === 'help') {
+            const info = SM.sessionInfo(sender)
+            return reply(
+                `💻 *Bera Shell — Interactive Terminal*\n\n` +
+                `📁 CWD: \`${info.cwd}\`\n` +
+                `⏱️ Session: ${info.uptime} old\n` +
+                (info.activeProject ? `🏗️ Project: ${info.activeProject}\n` : '') +
+                `\n*Usage:*\n` +
+                `  ${prefix}shell <command> — run any command\n` +
+                `  ${prefix}shell cd <dir> — change directory\n` +
+                `  ${prefix}shell history — last 10 commands\n` +
+                `  ${prefix}shell status — session info\n` +
+                `  ${prefix}shell reset — new session\n\n` +
+                `*Examples:*\n` +
+                `  ${prefix}shell ls -la\n` +
+                `  ${prefix}shell node -e "console.log(1+1)"\n` +
+                `  ${prefix}shell python3 --version\n` +
+                `  ${prefix}shell npm init -y\n` +
+                `  ${prefix}shell git status`
+            )
+        }
+
+        if (text === 'reset') {
+            SM.resetSession(sender)
+            return reply(`🔄 Session reset. New workspace: \`${SM.sessionInfo(sender).cwd}\``)
+        }
+
+        if (text === 'status' || text === 'info') {
+            const info = SM.sessionInfo(sender)
+            return reply(
+                `💻 *Session Status*\n\n` +
+                `📁 CWD: \`${info.cwd}\`\n` +
+                `🆔 User ID: ${info.uid}\n` +
+                `⏱️ Uptime: ${info.uptime}\n` +
+                `🕐 Last active: ${info.lastActive}\n` +
+                `📜 History: ${info.historyCount} commands\n` +
+                (info.activeProject ? `🏗️ Project: ${info.activeProject}` : '')
+            )
+        }
+
+        if (text === 'history') {
+            const hist = SM.getHistory(sender, 10)
+            if (!hist.length) return reply(`📜 No history yet.`)
+            const lines = hist.map((h, i) => `${i+1}. \`${h.cmd}\`\n   ${h.output.slice(0,60)}...`)
+            return reply(`📜 *Last ${hist.length} commands:*\n\n${lines.join('\n\n')}`)
+        }
+
+        // Run the command in session
+        await react('⏳')
+        const result = await SM.runInSession(sender, text, 30000)
+        const info   = SM.sessionInfo(sender)
+        await react(result.success ? '✅' : '❌')
+
+        const header = `💻 \`${text}\``
+        const footer = `\n📁 ${info.cwd}`
+        const body   = result.output ? `\n\`\`\`\n${result.output.slice(0, 2800)}\n\`\`\`` : '\n_(no output)_'
+
+        return reply(`${header}${body}${footer}`)
+    }
+
+    return _origHandle(m, ctx)
+}
+handleWrapper.before = handle.before
+handleWrapper.command = ['bera', 'agent', 'chatbot', 'beraclone', 'workspace', 'tagreply', 'transcribe', 'listen', 'beratrigger', 'beratrig', 'beralisten',
+    'remember', 'recall', 'memories', 'forget', 'deletememory',
+    'berahistory', 'apidocs', 'cron',
+    'scaffold', 'create', 'init',
+    'newrepo', 'createrepo',
+    'gitpush', 'pushrepo',
+    'pm2list', 'pm2ls', 'processes',
+    'pm2start', 'startapp',
+    'pm2stop', 'stopapp',
+    'pm2logs', 'applogs',
+    'replit', 'rpl',
+    'shell', 'term', 'terminal']
+handleWrapper.tags = ['ai']
+handleWrapper.isBeraAI = true
+
+module.exports = handleWrapper
 module.exports.handleAction = handleAction

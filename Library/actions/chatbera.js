@@ -3,14 +3,25 @@
 // Trained on 433 real WhatsApp messages from 4 different chats
 
 const axios = require('axios')
+const brain = require('./brain')
 const config = require('../../Config')
+const { _sanitizeIdentity } = require('../lib/bera')
 
-const KEITH = 'https://keith-api.vercel.app'
-const APISKEITH = 'https://apiskeith.top'
+// Free-model brain (Gemini/Groq) with the Casper chain as fallback.
+const _overchat = async (q, timeoutMs = 18000) => {
+    const r = await brain.chat([{ role: 'user', content: q }], { timeout: timeoutMs })
+    return r.success ? _sanitizeIdentity(r.text) : null
+}
 
 // ── Pre-built style profile (trained on real chat exports) ────────────────────
 const PREBUILT_PROFILE = {
-    myName: 'Developer Bera',
+    myName: 'Bruce Bera',
+    myFullName: 'Bruce Bera',
+    myPhone: '254116763755',
+    myAge: 21,
+    myCountry: 'Kenya',
+    myCity: 'Nairobi',
+    myGithub: 'bera-tech-ai',
     myMessages: [
     "Yooh mkuu",
     "Soko akuna😂",
@@ -75,7 +86,7 @@ const PREBUILT_PROFILE = {
     "Ndo nafika kejani sasa😂",
     "Iza nimekua na exams kadhaa",
     "Iza kuna fala amekua anasumbua😂",
-    "mongodb+srv://ellyongiro8:QwXDXE6tyrGpUTNb@cluster0.tyxcmm9.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0",
+    "Nilitumia mongodb",
     "Test hii",
     "Waazi kiasi tu",
     "devs-place.onrender.com",
@@ -219,10 +230,11 @@ const getQuickReply = (text) => {
 getSystemPrompt = (profile) => {
     const msgs = (profile?.myMessages || PREBUILT_PROFILE.myMessages || [])
         .filter(m => m && m.length > 1 && m.length < 120)
+        .filter(m => !/(?:mongodb(?:\+srv)?:\/\/|(?:api[_ -]?key|access[_ -]?token|password|secret)\s*[:=])/i.test(m))
         .slice(0, 50)
+        .map(m => m.replace(/https?:\/\/\S+/gi, '[link]').replace(/\b(?:\+?\d[\d\s().-]{7,}\d)\b/g, '[number]'))
         .join('\n')
-    const name = profile?.myName || PREBUILT_PROFILE.myName || 'Developer Bera'
-    return `You are ${name}, a real 21-year-old Kenyan guy texting on WhatsApp. These are your REAL sent messages — match this style EXACTLY:
+    return `You are Bera AI, a friendly WhatsApp assistant built by Bera Tech. Use the examples only as a guide to casual Kenyan WhatsApp style; do not claim to be the person who wrote them or repeat private details from them:
 
 ${msgs}
 
@@ -230,72 +242,71 @@ How you text (strict rules based on your real messages):
 - Keep it SHORT: 1-2 sentences max, often just 1-5 words
 - Use 😂 in almost every message to friends
 - Use 🥲 when something is relatable or painful ("Thanks bruv🥲", "Enyewe🥲")
-- Use Sheng/English mix: mkuu, bana, naah, waazi, yooh, ndo, nko, leo, iza, enyewe
+- Default to clear, casual English. Use Sheng only when the user explicitly asks for it or is currently speaking Sheng.
+- Style examples (mkuu, bana, naah, waazi, yooh, ndo, nko, leo, iza, enyewe) are optional and must not override the requested language.
 - With male friends: "Mkuu", "Bana", "Man", "Bruv", "Bro", "Mzee"
 - With girlfriend: "Babe", "ml" — loving but real and casual
 - Almost NO punctuation — no full stops, no commas usually
 - Almost NO capital letters unless starting a name or "I"
 - Common phrases you use: "Waazi", "Exactly", "Eeh😂", "Walai😂", "Adi wewe😂😂", "Iza"
 - When excited or shocked: "Wuueh😂", "Baaas🥲", "Naah bana😂"
-- NEVER say you are an AI — you are a real person
-- NEVER say you are Keith AI or any AI
+- Be transparent that you are Bera AI if asked who or what you are; never impersonate the person whose examples inspired the style
+- Do not reveal phone numbers, credentials, private links, or other personal details from the examples
 - NEVER write long formal paragraphs
 - Reply to what was actually said — read the context`
 }
 
-// ── Generate reply ────────────────────────────────────────────────────────
+// ── Strip AI thinking blocks from response ────────────────────────────────────
+const cleanReply = (text) => {
+    if (!text) return ''
+    let t = String(text)
+    // Remove DeepSeek <think>...</think> blocks entirely
+    t = t.replace(/<think>[\s\S]*?<\/think>/gi, '')
+    // Remove any markdown bold/italic asterisks
+    t = t.replace(/\*\*(.*?)\*\*/g, '$1').replace(/\*(.*?)\*/g, '$1')
+    // Remove "As Developer Bera:" or similar AI prefixes
+    t = t.replace(/^(As\s+)?[\w\s]+:\s*/i, '')
+    // Trim and keep it short — max 2 sentences
+    t = t.trim()
+    const sentences = t.split(/(?<=[.!?])\s+/)
+    if (sentences.length > 2) t = sentences.slice(0, 2).join(' ')
+    return t.slice(0, 250).trim()
+}
+
+// ── Generate reply using Gifted Overchat / DeepSeek (primary) ────────────────
 generateStyleReply = async (incomingText, styleData) => {
     try {
         // 1. Quick reply — instant, no AI needed for common phrases
         const quick = getQuickReply(incomingText)
-        if (quick) {
-            console.log('[CHATBERA] ⚡ Quick reply:', quick)
-            return { success: true, reply: quick }
-        }
+        if (quick) return { success: true, reply: quick }
 
         // 2. Build profile
         const dbProfile = global.db?.data?.chatbera?.profile
         const profile = (dbProfile && dbProfile.myMessages && dbProfile.myMessages.length > 0)
             ? dbProfile : PREBUILT_PROFILE
         const sysPrompt = getSystemPrompt(profile)
+        const name = profile.myName || 'Bera'
+        const prompt = sysPrompt + '\n\nSomeone said: ' + incomingText + '\n\n' + name + ':'
 
-        // 3. apiskeith.top gpt41Nano (fast, free, no key needed)
-        try {
-            const prompt = sysPrompt + '\n\nUser said: ' + incomingText + '\n\nReply as ' + (profile.myName || 'Bera') + ':'
-            const res = await axios.get(`${APISKEITH}/ai/gpt41Nano`, { params: { q: prompt.slice(0, 800) }, timeout: 15000 })
-            const aiReply = res.data?.result || res.data?.response
-            if (aiReply && typeof aiReply === 'string' && aiReply.length > 1) {
-                console.log('[CHATBERA] ✅ gpt41Nano replied')
-                return { success: true, reply: aiReply.slice(0, 300) }
-            }
-        } catch (e) {
-            console.log('[CHATBERA] gpt41Nano failed:', e.message)
+        // 3. Gifted Overchat / DeepSeek — PRIMARY (correct apikey)
+        const raw1 = await _overchat(prompt.slice(0, 2000), 18000)
+        if (raw1) {
+            const reply = cleanReply(raw1)
+            if (reply.length > 0) return { success: true, reply }
         }
 
-        // 4. Xwolf Gemini AI — fast, reliable fallback
-        try {
-            const prompt = sysPrompt + '\n\nUser said: ' + incomingText + '\n\nReply as ' + (profile.myName || 'Bera') + ':'
-            const res = await axios.get('https://apis.xwolf.space/api/ai/gemini', {
-                params: { q: prompt.slice(0, 2000) },
-                timeout: 25000
-            })
-            const reply = res.data?.result || res.data?.response || res.data?.answer ||
-                          (typeof res.data === 'string' ? res.data : null)
-            if (reply && typeof reply === 'string' && reply.length > 1) {
-                console.log('[CHATBERA] ✅ Xwolf Gemini replied as', profile.myName || 'Bera')
-                return { success: true, reply: String(reply).trim().slice(0, 300) }
-            }
-        } catch (e) {
-            console.log('[CHATBERA] Xwolf failed:', e.message)
+        // Xcasper provider chain already includes the configured fallbacks.
+        const rawFallback = await _overchat(prompt.slice(0, 2000), 20000)
+        if (rawFallback) {
+            const reply = cleanReply(rawFallback)
+            if (reply.length > 0) return { success: true, reply }
         }
 
-        // 4. Last resort — pick random real message from training data
+        // 5. Last resort — pick from real training messages
         const msgs = (profile.myMessages || PREBUILT_PROFILE.myMessages || [])
             .filter(m => m && m.length > 2 && m.length < 80)
         if (msgs.length > 0) {
-            const pick = msgs[Math.floor(Math.random() * msgs.length)]
-            console.log('[CHATBERA] ⚠️ Using fallback message')
-            return { success: true, reply: pick }
+            return { success: true, reply: msgs[Math.floor(Math.random() * msgs.length)] }
         }
 
         return { success: false, error: 'All options failed.' }
@@ -311,16 +322,15 @@ const analyzeStyle = async (myMessages, myName) => {
 1. Message length, 2. Punctuation, 3. Emojis, 4. Energy/vibe, 5. Common phrases, 6. Language mix.
 Their messages:
 ${sample}`
-        let res
-        try {
-            res = await axios.get(`${APISKEITH}/ai/gpt41Nano`, { params: { q: prompt }, timeout: 20000 })
-            if (!res.data?.result) throw new Error('no result')
-        } catch {
-            try {
-                res = await axios.get(`${KEITH}/api/gpt4`, { params: { prompt }, timeout: 20000 })
-            } catch { return PREBUILT_PROFILE.styleAnalysis }
-        }
-        return res.data?.result || res.data?.response || PREBUILT_PROFILE.styleAnalysis
+
+        // Primary: Gifted Overchat / DeepSeek
+        const oc = await _overchat(prompt.slice(0, 2000), 20000)
+        if (oc && oc.length > 20) return oc
+
+        const fallback = await _overchat(prompt.slice(0, 2000), 20000)
+        if (fallback && fallback.length > 10) return fallback
+
+        return PREBUILT_PROFILE.styleAnalysis
     } catch {
         return PREBUILT_PROFILE.styleAnalysis
     }
@@ -397,16 +407,11 @@ function buildStylePrompt(profile, userMsg) {
     )
 }
 
-// Generate a style-matched reply using Xwolf Gemini AI
-async function generateStyleReply(userMsg, profile) {
+// Generate a style-matched reply using Xcasper.
+async function generateStyleReplyXwolf(userMsg, profile) {
     try {
         const prompt = 'You mimic WhatsApp texting styles exactly. Short, natural, no asterisks or markdown.\n\n' + buildStylePrompt(profile, userMsg)
-        const r = await axios.get('https://apis.xwolf.space/api/ai/gemini', {
-            params: { q: prompt.slice(0, 2000) },
-            timeout: 20000
-        })
-        const reply = r.data?.result || r.data?.response || r.data?.answer ||
-                      (typeof r.data === 'string' ? r.data : null)
+        const reply = await _overchat(prompt.slice(0, 2200), 20000)
         if (!reply) return { success: false, error: 'No response' }
         return { success: true, reply: String(reply).trim() }
     } catch (e) {
@@ -415,4 +420,13 @@ async function generateStyleReply(userMsg, profile) {
 }
 
 
-module.exports = { parseExport, getSenders, buildStylePrompt, generateStyleReply, analyzeStyle, getPrebuiltProfile, PREBUILT_PROFILE }
+module.exports = { 
+    parseExport, 
+    getSenders, 
+    buildStylePrompt, 
+    generateStyleReply, 
+    generateStyleReplyXwolf,
+    analyzeStyle, 
+    getPrebuiltProfile, 
+    PREBUILT_PROFILE 
+}

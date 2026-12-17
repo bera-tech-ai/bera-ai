@@ -1,8 +1,21 @@
 const config = require('../Config')
 const { isAuthorized } = require('../Auth')
 const { getUser } = require('../Database')
+const { getAccessContext, authorizeCommand } = require('../Library/lib/permissions')
 const fs = require('fs')
 const path = require('path')
+const { sendGroupReply } = require('../Library/lib/group-mentions')
+const { formatBeraCard } = require('../Library/lib/bera-card')
+const { getInteractiveReply } = require('../Library/lib/interactive-replies')
+const waActions = require('../Library/lib/wa-actions')
+const { assertAccepted, BAILEYS_ACCEPTED_MESSAGE, PIN_ACCEPTED_MESSAGE } = require('../Library/lib/truthful-status')
+const referents = require('../Library/lib/referents')
+const agentDispatch = require('../Library/lib/agent-dispatch')
+const { buildCommandMap: buildRegistryMap, RegistryCollisionError } = require('../Library/lib/command-registry')
+const { groupGuardEnabled, getToggle, setToggle } = require('../Library/lib/bot-settings')
+const { unwrapMessageContent } = require('../Library/lib/message-content')
+
+const delay = (ms) => new Promise(r => setTimeout(r, ms))
 
 // Pre-warm library modules so first command has zero load delay
 try { require('../Library/actions/music') } catch {}
@@ -12,19 +25,24 @@ try { require('gifted-btns') } catch {}
 
 const _seenMsgIds = new Set()
 
-const commandFiles = ['general', 'bera', 'group', 'admin', 'media', 'gifted', 'key', 'pterodactyl']
-const handlers = commandFiles.map(f => require(`../Commands/${f}`))
+const commandFiles = ['general', 'bera', 'group', 'admin', 'media', 'berahost', 'gifted', 'key', 'pterodactyl', 'tools']
+const handlers = commandFiles.map(f => {
+    const handler = require(`../Commands/${f}`)
+    try { handler.__source = `Commands/${f}.js` } catch {}
+    return handler
+})
 
 const loadPlugins = () => {
     const pluginDir = path.resolve('./Plugins')
     if (!fs.existsSync(pluginDir)) return
-    const files = fs.readdirSync(pluginDir).filter(f => f.endsWith('.js') && f !== 'example.js')
+    const files = fs.readdirSync(pluginDir).filter(f => f.endsWith('.js') && f !== 'example.js').sort()
     for (const file of files) {
         try {
             const plugin = require(path.join(pluginDir, file))
             const isFunc = plugin && typeof plugin === 'function'
-            const isObj  = plugin && typeof plugin === 'object' && (plugin.command || plugin.all)
+            const isObj  = plugin && typeof plugin === 'object' && (plugin.command || plugin.commands || plugin.all || plugin.run)
             if (isFunc || isObj) {
+                try { plugin.__source = `Plugins/${file}` } catch {}
                 handlers.push(plugin)
                 console.log(`[PLUGIN] Loaded: ${file}`)
             } else {
@@ -37,18 +55,47 @@ const loadPlugins = () => {
 }
 loadPlugins()
 
+// Init background monitor engine
+try {
+    const { init: initMonitor } = require('../Library/lib/monitor')
+    initMonitor()
+} catch (e) { console.error('[monitor] init error:', e.message) }
+
+// Phase 2 (§18): strict registry. buildRegistryMap() throws on a Bera-vs-Bera
+// collision in strict mode. The 162 pre-existing duplicate registrations are
+// declared explicitly in Library/lib/shadowed-commands.json (winner +
+// shadowed sources, first handler wins — unchanged behaviour), so startup is
+// clean; any NEW or changed duplicate is not in that declaration and still
+// logs loudly here, and fails startup with BERA_STRICT_REGISTRY=1.
+let registryCollisions = []
+let registryShadowed = []
 const buildCommandMap = () => {
-    const map = new Map()
-    for (const handler of handlers) {
-        const cmds = Array.isArray(handler.command) ? handler.command : [handler.command].filter(Boolean)
-        for (const cmd of cmds) {
-            map.set(cmd.toLowerCase(), handler)
-        }
+    let declaredShadowed = {}
+    try { declaredShadowed = require('../Library/lib/shadowed-commands.json') } catch {}
+    const { map, collisions, shadowed } = buildRegistryMap(handlers, {
+        strict: process.env.BERA_STRICT_REGISTRY === '1',
+        shadowed: declaredShadowed,
+    })
+    registryCollisions = collisions
+    registryShadowed = shadowed
+    for (const collision of collisions) {
+        console.error(`[registry] COLLISION .${collision.name} claimed by ${collision.owners.join(' vs ')} — first handler wins`)
     }
+    if (collisions.length) console.error(`[registry] ${collisions.length} undeclared Bera-vs-Bera collision(s); declare them in Library/lib/shadowed-commands.json or set BERA_STRICT_REGISTRY=1 to fail on them`)
+    console.log(`[registry] ${map.size} commands registered; ${shadowed.length} declared shadowed duplicate(s) resolved first-wins`)
     return map
 }
+const getRegistryCollisions = () => registryCollisions
+const getRegistryShadowed = () => registryShadowed
 
 let commandMap = buildCommandMap()
+try {
+    const importedCommandBridge = require('../Library/lib/xadon-bridge')
+    const imported = importedCommandBridge.register(commandMap)
+    console.log(`[Bera extra commands] Loaded ${imported.total} commands; added ${imported.direct} direct commands; ${imported.privileged} privileged commands are gated`)
+} catch (error) {
+    console.error('[Bera extra commands] Import disabled:', error.message)
+}
 
 const getPrefix = () => {
     try {
@@ -58,15 +105,46 @@ const getPrefix = () => {
     return config.prefix
 }
 
+// Legacy commands often call conn.sendMessage({ text }) directly instead of
+// ctx.reply(). Keep those commands on the same response-card path without
+// touching media, reactions, documents, polls, or other structured payloads.
+const cardConnection = (conn, message, title, subtitle) => new Proxy(conn, {
+    get(target, property) {
+        if (property !== 'sendMessage') {
+            const value = target[property]
+            return typeof value === 'function' ? value.bind(target) : value
+        }
+        return (jid, content, options) => {
+            if (content && typeof content === 'object' && typeof content.text === 'string' && content.raw !== true && content.card !== false) {
+                const { raw, card, cardTitle, cardSubtitle, cardType, cardStatus, cardFooter, ...payload } = content
+                content = {
+                    ...payload,
+                    text: formatBeraCard(content.text, {
+                        title: cardTitle || title,
+                        subtitle: cardSubtitle || subtitle,
+                        type: cardType,
+                        status: cardStatus,
+                        footer: cardFooter,
+                    })
+                }
+            }
+            return target.sendMessage(jid, content, options)
+        }
+    }
+})
+
 const smsg = (conn, m) => {
     if (!m) return m
-    const M = m.message
-    if (!M) return m
+    // Unwrap deviceSentMessage/ephemeral/viewOnce/etc. — the owner's own
+    // self-chat messages arrive wrapped, and reading the wrapper directly
+    // yields m.text="" so the fromMe guard drops real commands.
+    const M = unwrapMessageContent(m.message)
+    if (!m.message) return m
 
     m.mtype = Object.keys(M).find(k => k !== 'messageContextInfo') || ''
     m.msg = M[m.mtype] || {}
 
-    m.text = m.msg?.text || m.msg?.caption || m.msg?.conversation ||
+    m.text = getInteractiveReply(m.msg) || m.msg?.text || m.msg?.caption || m.msg?.conversation ||
         (m.mtype === 'conversation' ? M.conversation : '') || ''
     m.mimetype = m.msg?.mimetype || ''
     m.body = m.text
@@ -102,6 +180,9 @@ const smsg = (conn, m) => {
     m.fromMe = m.key?.fromMe || false
     m.isGroup = m.chat?.endsWith('@g.us') || false
     m.pushName = m.pushName || ''
+    m.mentionedJid = m.msg?.contextInfo?.mentionedJid || []
+    m.isBeraMentioned = m.mentionedJid.some(j => String(j).split(':')[0] === String(conn.user?.id || '').split(':')[0])
+    m.quotedText = m.quoted?.text || ''
 
     return m
 }
@@ -115,11 +196,40 @@ const checkAutoReply = async (conn, m, text) => {
     const lower = text.toLowerCase()
     for (const [keyword, response] of Object.entries(autoReplies)) {
         if (lower.includes(keyword.toLowerCase())) {
-            await conn.sendMessage(m.chat, { text: response }, { quoted: m })
+            await sendGroupReply(conn, m, response, { cardTitle: 'AUTO REPLY', cardSubtitle: 'BERA AUTOMATION' })
             return true
         }
     }
     return false
+}
+
+const sendOptInVoiceReply = async (conn, m, text, languagePreference = 'en', opts = {}) => {
+    if (!conn?.sendMessage || !m?.chat) return false
+    const sender = String(m.sender || '').replace(/:\d+@/, '@').toLowerCase()
+    const prefs = global.db?.data?.chatbera || {}
+    // PMs: per-user opt-in (.voice auto on / "from now on use voice").
+    // Groups: per-chat opt-in — only the owner can switch it on, so one
+    // member can't make the bot voice-note a whole group.
+    // opts.force skips the opt-in gate for callers that made their own
+    // decision (the ChatBera voice-reply rule); length/TTS failure handling
+    // and the bot-sent voice registry marking below apply either way.
+    const voiceOn = opts.force === true ? true : (m.isGroup ? prefs.voiceChats?.[m.chat] === true : prefs.voiceReplies?.[sender] === true)
+    if (!voiceOn) return false
+    try {
+        const { fetchTts, resolveSpeechLanguage, toSpeechText } = require('../Library/actions/tts')
+        // Speak the words, not the card frame: long/formatted replies and
+        // empty-after-cleaning replies fall back to text.
+        const speakable = toSpeechText(text)
+        if (!speakable || speakable.length > 1200) return false
+        const audio = await fetchTts(speakable, resolveSpeechLanguage(speakable, languagePreference))
+        const sent = await conn.sendMessage(m.chat, { audio, mimetype: 'audio/ogg; codecs=opus', ptt: true }, { quoted: m })
+        // Register the bot's own voice note so auto-listen never transcribes it back (self-bot loop guard).
+        require('../Library/actions/voice-listen').markBotSentVoice(sent?.key?.id)
+        return true
+    } catch (error) {
+        console.error('[VOICE REPLY]', error?.message || 'voice generation failed')
+        return false
+    }
 }
 
 // ── Anti-spam tracker (in-memory) ─────────────────────────────────────────
@@ -209,7 +319,7 @@ const handleReaction = async (conn, reactionMsg) => {
         const { searchAndDownload }      = require('../Library/actions/music')
         const { analyzeImageFromBuffer } = require('../Library/actions/vision')
 
-        const react = (e) => conn.sendMessage(chat, { react: { text: e, key: reactionMsg.key } }).catch(() => {})
+        const react = (e) => conn.sendMessage(chat, { react: { text: e, key: reactionMsg.key } }).catch((err) => { console.error('[HANDLER] Reaction send failed:', err?.message || err) })
 
         if (emoji === '🌐' && orig.text) {
             await react('⏳')
@@ -256,8 +366,10 @@ const handleReaction = async (conn, reactionMsg) => {
             } else if (orig.text && emoji === '🔍') {
                 await react('⏳')
                 const res = await webSearch(orig.text.slice(0, 200))
-                if (res.success) {
-                    await conn.sendMessage(chat, { text: `🔍 *${orig.text.slice(0, 60)}*\n\n${res.result}` }, { quoted: reactionMsg })
+                if (res.success && res.results?.length) {
+                    // web-search returns { results } (not `result`); format it.
+                    const { formatSearchResults } = require('../Library/actions/web-search')
+                    await conn.sendMessage(chat, { text: formatSearchResults(orig.text.slice(0, 200), res) }, { quoted: reactionMsg })
                     await react('✅')
                 } else await react('❌')
             }
@@ -284,48 +396,70 @@ const checkAntiLink = async (conn, m, text, isOwner) => {
     return true
 }
 
-// ── Anti-ViewOnce: re-send view-once media without restriction ─────────────
+// ── Anti-ViewOnce: silently re-send view-once media (sender is never notified) ─
+const VIEW_ONCE_TYPES = new Set(['viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension'])
+
 const checkAntiViewOnce = async (conn, m) => {
     try {
-        const chat   = m.chat
-        const raw    = m.message || {}
-        // Detect view-once message types
-        const voImg  = raw.viewOnceMessage?.message?.imageMessage
-                    || raw.viewOnceMessageV2?.message?.imageMessage
-                    || raw.viewOnceMessageV2Extension?.message?.imageMessage
-        const voVid  = raw.viewOnceMessage?.message?.videoMessage
-                    || raw.viewOnceMessageV2?.message?.videoMessage
-                    || raw.viewOnceMessageV2Extension?.message?.videoMessage
-        const voAud  = raw.viewOnceMessage?.message?.audioMessage
-                    || raw.viewOnceMessageV2?.message?.audioMessage
-        if (!voImg && !voVid && !voAud) return
+        if (m.key?.fromMe) return
+        const chat = m.chat
+        const raw  = m.message || {}
 
-        const key = m.isGroup ? `antiviewonce_${chat}` : 'antiviewonce'
-        const antivoOn = global.db?.data?.settings?.[key]
-        if (!antivoOn) return
+        // Detect any view-once wrapper
+        const isViewOnce = VIEW_ONCE_TYPES.has(m.mtype)
+            || Object.keys(raw).some(k => VIEW_ONCE_TYPES.has(k))
+            || m.msg?.viewOnce === true
 
-        const sender = m.sender || m.key?.participant || m.key?.remoteJid
-        const num    = sender?.split('@')[0] || '?'
+        if (!isViewOnce) return
 
-        await conn.sendMessage(chat, {
-            text: `👁️ *Anti-ViewOnce Alert*\n@${num} sent a view-once ${voImg ? 'image' : voVid ? 'video' : 'audio'}:`,
-            mentions: [sender]
-        })
+        const settingKey = m.isGroup ? `antiviewonce_${chat}` : 'antiviewonce'
+        if (!global.db?.data?.settings?.[settingKey]) return
 
-        // Re-download and re-send without view-once
-        const msgForDownload = {
-            key: m.key,
-            message: raw.viewOnceMessage?.message
-                   || raw.viewOnceMessageV2?.message
-                   || raw.viewOnceMessageV2Extension?.message
-                   || raw
+        // Extract inner image/video/audio
+        let imageMsg = null, videoMsg = null, audioMsg = null
+        for (const wrapKey of VIEW_ONCE_TYPES) {
+            const wrapper = raw[wrapKey]
+            if (!wrapper) continue
+            const inner = wrapper.message || wrapper
+            imageMsg = imageMsg || inner.imageMessage || null
+            videoMsg = videoMsg || inner.videoMessage || null
+            audioMsg = audioMsg || inner.audioMessage || null
         }
-        const buf = await conn.downloadMediaMessage(msgForDownload).catch(() => null)
-        if (!buf) return
+        // Direct msg fallback
+        if (!imageMsg && !videoMsg && !audioMsg && m.msg) {
+            const mime = m.msg?.mimetype || ''
+            if (mime.startsWith('video'))      videoMsg = m.msg
+            else if (mime.startsWith('audio')) audioMsg = m.msg
+            else                               imageMsg = m.msg
+        }
+        if (!imageMsg && !videoMsg && !audioMsg) return
 
-        if (voImg)      await conn.sendMessage(chat, { image: buf,  caption: '👁️ View-once image (revealed)' }).catch(() => {})
-        else if (voVid) await conn.sendMessage(chat, { video: buf,  caption: '👁️ View-once video (revealed)' }).catch(() => {})
-        else if (voAud) await conn.sendMessage(chat, { audio: buf,  mimetype: 'audio/ogg; codecs=opus' }).catch(() => {})
+        // Download — try multiple strategies silently
+        const mediaMsg = imageMsg || videoMsg || audioMsg
+        const mediaType = imageMsg ? 'image' : videoMsg ? 'video' : 'audio'
+        let buf = null
+        try {
+            const { downloadContentFromMessage } = require('@whiskeysockets/baileys')
+            const stream = await downloadContentFromMessage(mediaMsg, mediaType)
+            const chunks = []
+            for await (const chunk of stream) chunks.push(chunk)
+            buf = Buffer.concat(chunks)
+        } catch {}
+        if (!buf || buf.length === 0) {
+            buf = await conn.downloadMediaMessage({
+                key: m.key,
+                message: raw.viewOnceMessage?.message
+                       || raw.viewOnceMessageV2?.message
+                       || raw.viewOnceMessageV2Extension?.message
+                       || raw
+            }).catch(() => null)
+        }
+        if (!buf || buf.length === 0) return
+
+        // Send silently — no caption, no mention, no alert text
+        if (imageMsg)      await conn.sendMessage(chat, { image: buf }).catch(() => {})
+        else if (videoMsg) await conn.sendMessage(chat, { video: buf }).catch(() => {})
+        else if (audioMsg) await conn.sendMessage(chat, { audio: buf, mimetype: 'audio/ogg; codecs=opus' }).catch(() => {})
     } catch {}
 }
 
@@ -380,9 +514,11 @@ const handleAntiDelete = async (conn, deleteEvent) => {
             const chat  = key.remoteJid
             const msgId = key.id
             if (!chat || !msgId) continue
-            const antidelOn = global.db?.data?.settings?.[`antidelete_${chat}`]
-                || global.db?.data?.groups?.[chat]?.antidelete
-                || global.beraGroupSettings?.[chat]?.antidelete
+            const antidelOn = groupGuardEnabled({
+                settings: global.db?.data?.settings,
+                groups: global.db?.data?.groups,
+                inMemory: global.beraGroupSettings,
+            }, chat, 'antidelete')
             if (!antidelOn) continue
             const cached = _deletedMsgCache.get(msgId)
             if (!cached) continue
@@ -420,8 +556,11 @@ const handleAntiEdit = async (conn, updateEvent) => {
         for (const update of updates) {
             const chat = update?.key?.remoteJid
             if (!chat) continue
-            const antieditOn = global.db?.data?.settings?.[`antiedit_${chat}`]
-                || global.db?.data?.groups?.[chat]?.antiedit
+            const antieditOn = groupGuardEnabled({
+                settings: global.db?.data?.settings,
+                groups: global.db?.data?.groups,
+                inMemory: global.beraGroupSettings,
+            }, chat, 'antiedit')
             if (!antieditOn) continue
             const editContent = update?.update?.message?.editedMessage || update?.message?.editedMessage
             if (!editContent) continue
@@ -540,26 +679,94 @@ const debouncedDbWrite = () => {
     }, 2000)
 }
 
+const toMsgTs = (v) => {
+    if (typeof v === 'number' && Number.isFinite(v)) return v
+    if (typeof v === 'string' && v.trim() !== '') { const n = Number(v); return Number.isFinite(n) ? n : 0 }
+    if (v && typeof v.toNumber === 'function') { const n = v.toNumber(); return Number.isFinite(n) ? n : 0 }
+    if (v && typeof v.toString === 'function') { const n = Number(v.toString()); return Number.isFinite(n) ? n : 0 }
+    return 0
+}
+
+const isOwnAccountMessage = (conn, m) => {
+    // fromMe means the message was sent by this connected WhatsApp account.
+    // In self-bot mode that is always the owner.
+    if (m?.fromMe) return true
+    const own = [conn?.user?.id, conn?.user?.lid, conn?.user?.jid]
+        .filter(Boolean)
+        .map(v => String(v).replace(/:[0-9]+@/, '@').split('@')[0])
+    const candidates = [m?.sender, m?.senderAlt, m?.key?.participant, m?.key?.remoteJid]
+        .filter(Boolean)
+        .map(v => String(v).replace(/:[0-9]+@/, '@').split('@')[0])
+    return own.length > 0 && candidates.some(v => own.includes(v))
+}
+
+const debugInbound = (m, prefix) => {
+    if (process.env.BERA_DEBUG_INBOUND !== '1') return
+    console.log(`[INBOUND] ${prefix} fromMe=${!!m.fromMe} jid=${String(m.chat || '').split('@')[1] || '?'} mtype=${m.mtype || '?'} age=${m.messageTimestamp ? Math.round(Date.now() / 1000 - toMsgTs(m.messageTimestamp)) : -1}s text=${JSON.stringify(String(m.text || '').slice(0, 40))}`)
+}
+
 const handleMessage = async (conn, rawMsg) => {
+    // Cloud hooks (promo/reminders/monitor/append/status) live outside the
+    // frozen Connection/start.js — see Library/lib/cloud-hooks.js.
+    try { require('../Library/lib/cloud-hooks').ensureCloudHooks(conn, handleMessage) } catch {}
     try {
         const m = smsg(conn, rawMsg)
         if (!m || !m.message) return
+        debugInbound(m, 'handler')
 
         // ── DROP OLD / DUPLICATE MESSAGES ─────────────────────────────────────
         // Skip any message that arrived before the bot connected (replayed history)
-        const msgTime = m.messageTimestamp || rawMsg.messageTimestamp || 0
+        const msgTime = toMsgTs(m.messageTimestamp || rawMsg.messageTimestamp || 0)
         const readyAt = global.botReadyAt || 0
-        if (msgTime && readyAt && msgTime < readyAt - 5) return
+        // 180s grace: Baileys buffers events during initial app-state /
+        // history sync and flushes them late, so a message sent just
+        // before or during connect can surface minutes after its
+        // timestamp. Dropping those read as "online but not responding"
+        // (2026-12-13). The duplicate-id check below still prevents
+        // double execution of replayed history.
+        if (msgTime && readyAt && msgTime < readyAt - 180) {
+            // Owner commands/triggers sent while the bot was restarting are
+            // delivered after reconnect with pre-ready timestamps. Dropping
+            // them silently read as "online but dead" (2026-12-09). Let
+            // trigger-like fromMe messages through for 30 minutes; the
+            // duplicate-id check below still prevents double execution.
+            const _t = String(m.text || '').trim()
+            const _triggerLike = /^[.!#\/]/.test(_t) || /^(bera|agent)\b/i.test(_t)
+            const _ageS = Math.floor(Date.now() / 1000) - msgTime
+            if (!(m.fromMe && _triggerLike && _ageS <= 30 * 60)) {
+                console.log(`[HANDLER] dropped reason=pre-ready fromMe=${!!m.fromMe} age=${_ageS}s text=${JSON.stringify(_t.slice(0, 40))}`)
+                return
+            }
+            console.log(`[HANDLER] pre-ready owner trigger accepted age=${_ageS}s text=${JSON.stringify(_t.slice(0, 40))}`)
+        }
 
         // Skip duplicates (WhatsApp sometimes fires upsert twice for same msg)
         const msgId = rawMsg.key?.id
         if (msgId) {
-            if (_seenMsgIds.has(msgId)) return
+            if (_seenMsgIds.has(msgId)) { console.log(`[HANDLER] dropped reason=duplicate id=${String(msgId).slice(-8)}`); return }
             _seenMsgIds.add(msgId)
             if (_seenMsgIds.size > 500) {
                 const first = _seenMsgIds.values().next().value
                 _seenMsgIds.delete(first)
             }
+        }
+
+        // Phase 2 (§3): track referents for pronoun / "last message" resolution.
+        try { referents.recordInbound(m) } catch {}
+
+        // Preserve the original payload briefly: WhatsApp often strips media
+        // URLs from quoted view-once copies. Plugins can recover the exact
+        // message and use Baileys' updateMediaMessage re-upload hook.
+        try { require('../Library/lib/view-once-store').remember(rawMsg) } catch {}
+
+        // Anti-viewonce: in chats where it is switched on, download view-once
+        // media at arrival (the only reliable moment) and re-send it openly.
+        try { require('../Library/lib/view-once-capture').captureOnArrival(conn, rawMsg) } catch {}
+
+        // Persist user activity seen in live groups for read-only inactivity reports.
+        // Replayed and duplicate messages have already been excluded above.
+        if (m.isGroup) {
+            try { require('../Library/xadon-pack/src/lib/cody/plugin_groupActivity').trackGroupMessage(m, rawMsg) } catch {}
         }
 
         // ── INTERACTIVE BUTTON CLICK HANDLER ─────────────────────────────────
@@ -752,19 +959,112 @@ const handleMessage = async (conn, rawMsg) => {
             return
         }
 
-        // Voice notes are NOT auto-transcribed — user must explicitly request it.
-        // Use: .transcribe (while quoting a voice note)
-        //  or: quote the voice note and say "bera transcribe this"
+        // A number is an approval only when it quotes the exact, still-pending prompt.
+        // Rewrite it into the ordinary project command so authorization and case-state
+        // checks remain in the existing project-support handler.
+        const approvalText = m.text?.trim() || ''
+        if (approvalText === '1' || approvalText === '2') {
+            try {
+                const support = require('../Library/actions/project-support')
+                const approval = support.resolveApprovalReply({
+                    text: approvalText,
+                    quotedText: m.quoted?.text,
+                    quotedId: m.quoted?.id,
+                    chat: m.chat
+                })
+                if (approval) {
+                    const action = approval.action === 'approve'
+                        ? `approve ${approval.caseId}${approval.mode ? ` ${approval.mode}` : ''}`
+                        : `undo ${approval.caseId}`
+                    m.text = `${getPrefix()}agent project ${action}`
+                    m.body = m.text
+                }
+            } catch (error) {
+                console.error('[PROJECT APPROVAL REPLY]', error?.message || error)
+            }
+        }
+
+        // ── AUTO-LISTEN: voice notes are transcribed and handled as text ─────
+        // A voice note (ptt audio, no text) is downloaded and transcribed via
+        // Whisper (Casper groq-audio); the transcript becomes m.text/m.body so
+        // the normal flow below — chat, commands, agent, builds — treats it
+        // exactly as if typed. PMs: any voice note. Groups: owner only, so
+        // the bot does not answer every member's voice notes — UNLESS
+        // ChatBera is active in that group: ChatBera is the path answering
+        // members there, and it can only answer (and voice-reply to) a
+        // voice note that has been transcribed.
+        // SELF-BOT: this account IS the owner's number, so the owner's own
+        // voice notes arrive fromMe=true — in self-chat and in groups. They
+        // are eligible (self-chat detected against conn.user.id; groups via
+        // the owner check). Loop safety: bot-sent voice notes are registered
+        // by id in voice-listen.js and skipped, and any fromMe transcript
+        // still has to pass the fromMe trigger guard below, exactly like the
+        // owner's typed messages. Quoting a voice note + .transcribe /
+        // "bera transcribe this" still works explicitly via Commands/bera.js.
+        try {
+            const { isVoiceNoteMessage, applyVoiceTranscript } = require('../Library/actions/voice-listen')
+            if (isVoiceNoteMessage(m)) {
+                const voiceAuth = isAuthorized({
+                    sender: m.sender,
+                    alternates: [m.senderAlt, m.key?.participantAlt, m.key?.remoteJidAlt, m.msg?.contextInfo?.participantAlt].filter(Boolean)
+                })
+                const ownNumber = String(conn.user?.id || '').split('@')[0].split(':')[0]
+                const chatNumber = String(m.chat || '').split('@')[0].split(':')[0]
+                const isSelfChat = !m.isGroup && !!ownNumber && chatNumber === ownNumber
+                const isOwnerVoice = voiceAuth.isOwner || isOwnAccountMessage(conn, m)
+                // ChatBera-active group (same activation test the ChatBera
+                // branch below uses): members' voice notes are transcribed
+                // so ChatBera can answer them — and, per its voice-reply
+                // rule, answer in voice (m.fromVoiceNote).
+                const _cbPrefs = global.db?.data?.chatbera || {}
+                const groupChatBeraActive = !!m.isGroup
+                    && _cbPrefs.groupEnabled === true
+                    && !!(getToggle(global.db?.data || {}, 'chatbera') || _cbPrefs.enabled?.[m.chat]
+                        || (m.key?.remoteJidAlt ? _cbPrefs.enabled?.[m.key.remoteJidAlt] : undefined))
+                const heard = await applyVoiceTranscript(m, conn, { isOwner: isOwnerVoice, isSelfChat, groupChatBeraActive })
+                if (heard.status === 'failed') {
+                    console.error('[VOICE LISTEN] failed', heard.stage || '', heard.error || '')
+                    await conn.sendMessage(m.chat, { text: "🎙️ Sorry, I couldn't hear that voice note — transcription failed. Please try again or type it." }, { quoted: m }).catch(() => {})
+                    return
+                }
+            }
+        } catch (error) {
+            console.error('[VOICE LISTEN]', error?.message || error)
+        }
 
         const prefix = getPrefix()
-        const noPrefix = global.db?.data?.settings?.noPrefix || false
+        const noPrefix = getToggle(global.db?.data || {}, 'noPrefix')
         const rawText = m.text?.trim() || ''
 
-        // fromMe guard
+        // Remember the chat's most recent image so a follow-up question
+        // ("Agent whats this") can see it. Must run before the fromMe guard
+        // below, which drops trigger-less self-chat photos.
+        if (m.message?.imageMessage) {
+            try {
+                require('../Library/actions/vision').rememberRecentImage(m.chat, {
+                    key: m.key,
+                    message: m.message,
+                    mimetype: m.mimetype || m.message.imageMessage.mimetype || 'image/jpeg'
+                })
+            } catch {}
+        }
+
+        // ChatBera style learning was removed on 2026-11-26 at Bera's
+        // request, together with the training in ChatBera replies (it now
+        // answers in plain English / Kiswahili / a natural mix). Bot-sent
+        // replies are still registered in chatbera.sentReplies at the send
+        // sites; nothing consumes them as style samples anymore.
+
+
+        // fromMe guard — allow through if it's a "bera"/"agent" trigger
         if (m.fromMe) {
             const firstWord = rawText.split(/\s+/)[0].toLowerCase()
             const noPrefixHit = noPrefix && commandMap.has(firstWord)
-            if (!rawText.startsWith(prefix) && !noPrefixHit) return
+            const isOwnerTrigger = /^(bera|agent)\b/i.test(rawText.trim())
+            if (!rawText.startsWith(prefix) && !noPrefixHit && !isOwnerTrigger) {
+                console.log(`[HANDLER] dropped reason=fromMe-guard text=${JSON.stringify(rawText.slice(0, 40))}`)
+                return
+            }
         }
 
         if (!m.text?.trim() && !m.mimetype) return
@@ -775,14 +1075,20 @@ const handleMessage = async (conn, rawMsg) => {
         const sender = m.sender
         const chat = m.chat
 
-        const { authorized, isOwner } = isAuthorized(sender)
-        // Private mode — block non-owners when enabled
-        if (global.db?.data?.settings?.privateMode && !isOwner && !m.fromMe) return
+        let { authorized, isOwner } = isAuthorized({
+            sender,
+            alternates: [m.senderAlt, m.key?.participantAlt, m.key?.remoteJidAlt, m.msg?.contextInfo?.participantAlt].filter(Boolean)
+        })
+        if (!isOwner && isOwnAccountMessage(conn, m)) {
+            authorized = true
+            isOwner = true
+        }
+        const isSudo = !!(global.db?.data?.sudo || []).includes(sender)
 
         const existingUser = global.db?.data?.users?.[sender]
         if (existingUser?.banned) return
 
-        const text = m.text?.trim() || ''
+        let text = m.text?.trim() || ''
 
         // Command detection
         let isCmd, command, args, body
@@ -805,11 +1111,164 @@ const handleMessage = async (conn, rawMsg) => {
             isCmd = false; command = ''; args = []; body = ''
         }
 
+        // ── .agent INTERCEPT: route through the full intent system first ──────────
+        // When the user types ".agent <task>", we detect the intent of <task>.
+        // If it's an actionable intent (not generic chat/AI), we skip bera.js and
+        // run it through the same intent engine that "Bera ..." messages use.
+        // This is what makes ".agent send X to 254xxx", ".agent kick @user" etc. work.
+        let _agentForceMode = false
+        const _PASSTHROUGH_INTENTS = new Set(['chat', 'agent', 'menu', 'search', 'wiki',
+            'weather', 'define', 'translate', 'code_review', 'code_explain', 'bug_finder',
+            'code_gen', 'image_gen', 'music', 'yt_audio', 'yt_video', 'download',
+            'lyrics', 'media_lyrics', 'fun_joke', 'fun_fact', 'fun_quote', 'fun_coin',
+            'fun_8ball', 'fun_truth', 'fun_dare', 'fun_ship', 'fun_trivia', 'fun_roast',
+            'fun_story', 'fun_rap', 'fun_riddle', 'fun_motivate', 'gen_password',
+            'list_tools'])
+        if (isCmd && command === 'agent' && body && authorized) {
+            const { detectIntent: _di } = require('../Library/router')
+            const _preIntent = _di(body)
+            if (!_PASSTHROUGH_INTENTS.has(_preIntent)) {
+                // Actionable intent detected — redirect through the intent engine
+                text = body
+                isCmd = false
+                command = ''; args = []; body = ''
+                _agentForceMode = true
+            }
+        }
+
         // ── NON-COMMAND: only do lightweight group checks, then exit ──────
         if (!isCmd) {
+            // ChatBera is evaluated BEFORE the private-mode gate below:
+            // when ChatBera is ON it is the owner's public face and must
+            // answer PMs even in private mode, while the agent and every
+            // other NLP feature stay behind the gate. The agent-claim
+            // check is recomputed here from the router's own logic (the
+            // router further down computes the same thing as _agentAllowed)
+            // so a message the agent should handle is never taken here.
+            const _cbMentioned = m.isBeraMentioned || (m.message?.extendedTextMessage?.contextInfo?.mentionedJid || []).some(j => j === conn.user?.id)
+            // Toggle: settings.beraTrigger (default ON). When false, "bera/agent <text>" without prefix is ignored.
+            const _cbTriggerOn   = global.db?.data?.settings?.beraTrigger !== false
+            const _cbCustomTriggers = Array.isArray(global.db?.data?.settings?.beraTriggers)
+                ? global.db.data.settings.beraTriggers.filter(Boolean).map(x => String(x).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+                : []
+            const _cbTriggerPattern = new RegExp(`^\\s*(?:bera|agent${_cbCustomTriggers.length ? '|' + _cbCustomTriggers.join('|') : ''})\\b`, 'i')
+            // Only an explicit leading trigger or a direct mention activates the AI.
+            const _cbBeraCall  = _cbTriggerOn && text && _cbTriggerPattern.test(text)
+            // _agentForceMode: set when user used .agent <task> and we intercepted it above
+            const _cbAgentClaimed   = _cbMentioned || _cbBeraCall || _agentForceMode
+            // ── ChatBera mode: reply as the owner when activated ──────────────
+            // ChatBera: global mode OR per-chat mode
+            // Does NOT fire when the agent already handled the message (bera mentioned)
+            const chatberaGlobal = getToggle(global.db?.data || {}, 'chatbera')
+            const chatberaChat   = global.db?.data?.chatbera?.enabled?.[chat]
+                || (m.key?.remoteJidAlt ? global.db?.data?.chatbera?.enabled?.[m.key.remoteJidAlt] : undefined)
+            const chatberaOn = chatberaGlobal || chatberaChat
+            // Skip if message is from a group (PMs only) unless group mode enabled
+            const chatberaGroupOk = global.db?.data?.chatbera?.groupEnabled || false
+            // Media replies (2026-11-27): with ChatBera on, an image,
+            // sticker or GIF gets looked at via vision and answered
+            // too — a bare image has no text, so without this the
+            // branch below never fires for it. describeChatMedia
+            // returns null for non-media and on any failure, which
+            // keeps today's fallback: caption-only, or silence.
+            let _cbMedia = null
+            if (chatberaOn && !m.fromMe && !_cbAgentClaimed && (!m.isGroup || chatberaGroupOk)) {
+                _cbMedia = await require('../Library/actions/chatbera-media').describeChatMedia(conn, m).catch(() => null)
+            }
+            if (chatberaOn && !m.fromMe && (text || _cbMedia) && !_cbAgentClaimed && (!m.isGroup || chatberaGroupOk)) {
+                console.log('[CHATBERA] 🔥 Triggered for msg:', text.slice(0, 30), '| from:', sender)
+                  try {
+                      const { generateSimpleReply } = require('../Library/actions/beraai')
+                      const { normalizeLanguage } = require('../Library/actions/tts')
+                      const normalizedSender = String(sender || '').replace(/:\d+@/, '@').toLowerCase()
+                      const chatberaPrefs = global.db?.data?.chatbera || {}
+                      // Language flow: an explicitly stored preference (set
+                      // when the person asked, e.g. "reply in Sheng") always
+                      // wins. Otherwise detect THIS message's language and
+                      // answer in kind, per message — Sheng gets a natural English/Kiswahili mix,
+                      // Swahili gets Swahili, English gets English. The
+                      // detected language is never saved as a preference.
+                      const storedLanguage = chatberaPrefs.languagePreferences?.[normalizedSender]
+                      const { detectMessageLanguage } = require('../Library/actions/language-routing')
+                      const languagePreference = storedLanguage
+                          ? normalizeLanguage(storedLanguage)
+                          : detectMessageLanguage(text)
+                      const voiceRepliesEnabled = chatberaPrefs.voiceReplies?.[normalizedSender] === true && !m.isGroup
+                      conn.sendPresenceUpdate('composing', chat).catch(() => {})
+                      await new Promise(r => setTimeout(r, 800 + Math.random() * 1500))
+                      const peopleMemStr = require('../Library/actions/people-memory').formatForPrompt(sender, m.key?.remoteJidAlt)
+                      const turnText = _cbMedia
+                          ? require('../Library/actions/chatbera-media').composeMediaTurnText({ kind: _cbMedia.kind, description: _cbMedia.description, caption: text })
+                          : text
+                      const result = await generateSimpleReply(turnText, chat, languagePreference, { chatbera: true, peopleMemStr })
+                      if (result.success && result.reply) {
+                          // Voice-reply rule (Bera, 2026-11-26): a voice note in
+                          // always gets a voice reply; a typed conversation gets
+                          // its first 3 ChatBera replies in this chat as voice
+                          // notes, then text. Voice mode (voiceRepliesEnabled)
+                          // keeps today's behaviour exactly — text plus voice.
+                          // A new-rule voice reply REPLACES the text; if the
+                          // voice send cannot happen (reply too long for TTS,
+                          // or TTS fails) the text goes out instead, so the
+                          // reply is never lost and never sent twice.
+                          const { shouldVoiceReply } = require('../Library/actions/voice-reply-rule')
+                          const repliesSent = Number(chatberaPrefs.replyCounts?.[chat]) || 0
+                          // Group voice-only: owner ran `.voice auto on`
+                          // inside this group (chatbera.voiceChats[chat]).
+                          // Every ChatBera reply here is a voice note
+                          // INSTEAD of text — no first-3 limit. The voice
+                          // branch below replaces the text and only falls
+                          // back to text if TTS cannot send, so a reply
+                          // is never lost.
+                          const groupVoiceOnly = m.isGroup && chatberaPrefs.voiceChats?.[chat] === true
+                          const wantVoice = shouldVoiceReply({ fromVoiceNote: m.fromVoiceNote === true, voiceModeOn: voiceRepliesEnabled, groupVoiceOnly, repliesSent })
+                          let replySent = false
+                          if (voiceRepliesEnabled) {
+                              await sendGroupReply(conn, m, result.reply)
+                              replySent = true
+                              await sendOptInVoiceReply(conn, m, result.reply, languagePreference)
+                          } else if (wantVoice && await sendOptInVoiceReply(conn, m, result.reply, languagePreference, { force: true })) {
+                              replySent = true
+                          } else {
+                              await sendGroupReply(conn, m, result.reply)
+                              replySent = true
+                          }
+                          // Count every ChatBera reply actually sent, whatever
+                          // its form, persisted via db.write() (PostgreSQL-backed)
+                          // so a restart does not reset the first-3 allowance.
+                          if (replySent && global.db?.data) {
+                              const chatberaStore = global.db.data.chatbera || (global.db.data.chatbera = {})
+                              chatberaStore.replyCounts = chatberaStore.replyCounts || {}
+                              chatberaStore.replyCounts[chat] = repliesSent + 1
+                              // Register the sent reply text so ChatBera
+                              // style learning can tell bot-sent replies
+                              // apart from Bera's own messages (they both
+                              // arrive fromMe on this self-bot account).
+                              try {
+                                  const { registerSentReply } = require('../Library/actions/style-learning')
+                                  registerSentReply(chatberaStore, chat, result.reply)
+                              } catch {}
+                              await global.db.write().catch(() => {})
+                          }
+                          // People memory: learn durable facts this person
+                          // stated about themselves. Fire-and-forget — the
+                          // reply is already sent; learning never delays it
+                          // and never learns from the owner's own messages
+                          // (this branch only runs for !m.fromMe).
+                          require('../Library/actions/people-memory')
+                              .learnFromMessage({ jid: sender, altJid: m.key?.remoteJidAlt, text })
+                              .catch(() => {})
+                      }
+                      conn.sendPresenceUpdate('paused', chat).catch(() => {})
+                } catch (e) {
+                    console.error('[CHATBERA]', e.message)
+                }
+            }
+
             // ── PRIVATE MODE GATE: if bot is private, non-owners get NO response ──
-            // This blocks Bera Agent, ChatBera AI, auto-reply, and all NLP responses
+            // This blocks Bera Agent, auto-reply, and all NLP responses
             // for anyone who isn't the owner. Silent exit — no message sent.
+            // (ChatBera is handled above the gate — when ON it answers PMs.)
             if (!authorized) return
 
             // Anti-viewonce (groups + DMs)
@@ -818,11 +1277,27 @@ const handleMessage = async (conn, rawMsg) => {
             // Anti-spam / anti-link / anti-badwords for group messages
             if (m.isGroup) {
                 cacheForAntiDelete(m, chat)
+                // ── Soft-mute: auto-delete messages from muted members ──────────
+                if (!isOwner && !m.fromMe) {
+                    const mutedList = global.db?.data?.mutedMembers?.[chat]
+                    if (Array.isArray(mutedList) && mutedList.includes(sender)) {
+                        await conn.sendMessage(chat, { delete: m.key }).catch(() => {})
+                        return
+                    }
+                }
                 const spammed = await checkAntiSpam(conn, m, isOwner)
                 if (spammed) return
                 await checkAntiLink(conn, m, text, isOwner)
                 const badword = await checkAntiBadwords(conn, m, text, isOwner)
                 if (badword) return
+                // ── Anti-Text: instantly delete any text message ──────────────
+                if (text && !isOwner && !m.fromMe) {
+                    const antitextOn = global.db?.data?.settings?.[`antitext_${chat}`]
+                    if (antitextOn) {
+                        await conn.sendMessage(chat, { delete: m.key }).catch(() => {})
+                        return
+                    }
+                }
             }
             // Auto-reply (DM and group)
             // Auto-reply (DM and group)
@@ -876,27 +1351,79 @@ const handleMessage = async (conn, rawMsg) => {
             // Only fires when "bera" is said OR bot is @mentioned — in both
             // DMs and groups. Never fires on random messages.
             // ═══════════════════════════════════════════════════════════════
-            const _agentMentioned = (m.message?.extendedTextMessage?.contextInfo?.mentionedJid || []).some(j => j === conn.user?.id)
-            // Toggle: settings.beraTrigger (default ON). When false, "bera <text>" without prefix is ignored.
+            const _agentMentioned = m.isBeraMentioned || (m.message?.extendedTextMessage?.contextInfo?.mentionedJid || []).some(j => j === conn.user?.id)
+            // Toggle: settings.beraTrigger (default ON). When false, "bera/agent <text>" without prefix is ignored.
             const _beraTriggerOn   = global.db?.data?.settings?.beraTrigger !== false
-            const _agentBeraCall  = _beraTriggerOn && text && /\bbera\b/i.test(text)
-            const _agentWordCall  = text && /^agent[\s,:.]+/i.test(text)
-            const _agentAllowed   = _agentMentioned || _agentBeraCall || _agentWordCall
-            if (!m.fromMe && text && _agentAllowed) {
+            const _customTriggers = Array.isArray(global.db?.data?.settings?.beraTriggers)
+                ? global.db.data.settings.beraTriggers.filter(Boolean).map(x => String(x).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+                : []
+            const _triggerPattern = new RegExp(`^\\s*(?:bera|agent${_customTriggers.length ? '|' + _customTriggers.join('|') : ''})\\b`, 'i')
+            // Only an explicit leading trigger or a direct mention activates the AI.
+            const _agentBeraCall  = _beraTriggerOn && text && _triggerPattern.test(text)
+            // _agentForceMode: set when user used .agent <task> and we intercepted it above
+            const _agentAllowed   = _agentMentioned || _agentBeraCall || _agentForceMode
+            if ((!m.fromMe || _agentForceMode || isOwner) && text && _agentAllowed) {
                 const { detectIntent } = require('../Library/router')
-                const intent = detectIntent(text)
+                // Strip the trigger word ("bera" or "agent") from the start of the text
+                // so "agent kick @user" → detectIntent("kick @user") → 'kick_user' (not 'agent')
+                const _taskText = text.replace(/^\s*(bera|agent)[,:\s]+/i, '').trim() || text
+                const intent = detectIntent(_taskText)
+                // Use the stripped text inside all handlers for accurate parsing
+                text = _taskText
                 const agent  = require('../Library/actions/agent')
-                const react  = (e) => conn.sendMessage(chat, { react: { text: e, key: m.key } }).catch(() => {})
-                const reply  = (t) => conn.sendMessage(chat, { text: String(t) }, { quoted: m })
+                const react  = (e) => conn.sendMessage(chat, { react: { text: e, key: m.key } }).catch((err) => { console.error('[HANDLER] Reaction send failed:', err?.message || err) })
+                const reply  = async (t) => {
+                    const sent = await sendGroupReply(conn, m, String(t))
+                    try { if (sent?.key) referents.recordOutbound(chat, sent.key) } catch {}
+                    return sent
+                }
                 const fmt    = (lines) => lines.split('\n').slice(0, 30).map(l => '┃ ' + l.slice(0, 90)).join('\n')
+                if (['set_bio', 'set_bot_name', 'set_bot_ppic'].includes(intent)) {
+                    return reply('🔒 Agent-driven changes to the bot WhatsApp profile are disabled.')
+                }
+                const projectBuild = require('../Library/actions/project-build')
+                if (projectBuild.looksLikeProjectBuild(_taskText)) {
+                    await react('🏗️')
+                    try {
+                        const result = await projectBuild.runProjectBuild(_taskText, { userId: sender, conn, chat, message: m })
+                        await react(result.success ? '✅' : '⚠️')
+                    } catch (e) {
+                        await react('❌')
+                        await reply(`❌ Project build failed: ${e.message}`)
+                    }
+                    return
+                }
 
+                // ── Compute isAdmin HERE — critical for all group commands ────────
+                // isAdmin from the command path (line 3547+) is NOT in scope here.
+                // Without this, every group command returns "❌ I need admin rights"
+                // even when the bot IS actually an admin.
+                let isAdmin = false
+                let isSenderAdmin = false
+                if (m.isGroup) {
+                    try {
+                        const _access = await getAccessContext({ conn, chat, sender, isOwner, authorized })
+                        isAdmin = _access.isBotAdmin
+                        isSenderAdmin = _access.isSenderAdmin
+                    } catch (_e) {}
+                }
 
                 // ─────────────────────────────────────────────────────────────────
 
+                // Phase 2 (§2): one dispatcher for `.agent` and natural-language
+                // routing — identical tools, permissions and confirmation for
+                // both paths. path is only a log label; handling is the same.
+                if (await agentDispatch.dispatch({
+                    conn, sender, isOwner,
+                    access: { isGroup: m.isGroup, isSenderAdmin, isBotAdmin: isAdmin, isOwner },
+                    chat, m, intent, text, reply, react,
+                    path: _agentForceMode ? '.agent' : 'natural',
+                })) return
 
+                // WhatsApp message actions (react/pin/unpin/edit/delete/poll/
+                // forward/send) are handled by agent-dispatch.dispatch() above.
 
-
-                if (intent === 'bh_clone') {
+                if (intent === 'bh_clone' && !projectBuild.looksLikeProjectBuild(text)) {
                     if (!isOwner) { await reply('Owner only.'); return }
                     const bh = require('../Library/actions/berahost')
                     const words = text.split(/\s+/)
@@ -905,15 +1432,8 @@ const handleMessage = async (conn, rawMsg) => {
                     const phoneMatch = text.match(/(\d{6,15})/)
                     const newNameMatch = text.match(/(?:as|to)\s+([\w-]+)/i)
                     if (!nameCandidate) { await reply('Usage: deploy bot atassa  or  clone server atassa for 254712345678'); return }
-                    await react('🔄'); await reply('Cloning server "' + nameCandidate + '"...')
-                    const r = await bh.cloneServer(nameCandidate, phoneMatch ? phoneMatch[1] : null, newNameMatch ? newNameMatch[1] : null)
-                    if (r.success) {
-                        await react('✅')
-                        await reply('SUCCESS\n' + r.message)
-                        if (phoneMatch) {
-                            await conn.sendMessage(phoneMatch[1] + '@s.whatsapp.net', { text: 'YOUR BOT IS READY!\n' + r.message + '\nPanel: ' + bh.PANEL }).catch(()=>{})
-                        }
-                    } else { await react('❌'); await reply('Clone failed: ' + r.error) }
+                    await react('❌')
+                    await reply('Cloning is not supported by the BeraHost API — there is no clone endpoint for deployments. To run a second copy, deploy a fresh instance of the bot instead (e.g. ".bh" or "deploy bot <name>").')
                     return
                 }
 
@@ -924,30 +1444,20 @@ const handleMessage = async (conn, rawMsg) => {
                     const fileMatch = text.match(/(?:read|cat|get)\s+([\w/.~-]+\.\w+)/i)
                     const dirMatch  = text.match(/(?:ls|list|dir)\s+([\w/.~-]+)/i)
                     if (!onMatch) { await reply('Usage: list files on server atassa  or  read session/creds.json on atassa'); return }
-                    const srvName = onMatch[1]
-                    await react('📁')
-                    if (fileMatch) {
-                        const r = await bh.readServerFile(srvName, fileMatch[1])
-                        await reply(r.success ? r.content.slice(0,3000) : 'Error: ' + r.error)
-                    } else {
-                        const dir = dirMatch ? dirMatch[1] : '/'
-                        const r   = await bh.listServerFiles(srvName, dir)
-                        if (r.success) { await reply(r.files.map(f=>(f.isDir?'📁 ':'📄 ')+f.name+' ('+f.size+')').join('\n').slice(0,2000)) }
-                        else { await reply('Error: ' + r.error) }
-                    }
+                    await react('❌')
+                    await reply('Server file access is not available through the BeraHost API — the API exposes deployments, logs and metrics, not a file manager.')
                     return
                 }
 
                 if (intent === 'bh_owner_list') {
                     if (!isOwner) { await reply('Owner only.'); return }
                     const bh = require('../Library/actions/berahost')
-                    const pm = text.match(/(\d{6,15})/)
                     await react('📋')
-                    const r = pm ? await bh.listOwnerServers(pm[1]) : await bh.listServers()
+                    const r = await bh.listDeployments()
                     if (r.success) {
-                        const srvs = r.servers || []
-                        const rows = srvs.map(s => s.id + ' | ' + s.name + ' | ' + s.ram + 'MB').join('\n')
-                        await reply('Servers (' + srvs.length + '):\n' + (rows || 'None found'))
+                        const deps = r.deployments || r.data || []
+                        const rows = deps.map(d => d.id + ' | ' + (d.botName || d.name || d.botId || '') + ' | ' + bh.statusEmoji(d.status) + ' ' + d.status).join('\n')
+                        await reply('Deployments (' + deps.length + '):\n' + (rows || 'None found'))
                     } else { await reply('Error: ' + r.error) }
                     return
                 }
@@ -957,9 +1467,8 @@ const handleMessage = async (conn, rawMsg) => {
                     const bh = require('../Library/actions/berahost')
                     const nm = text.match(/(?:reinstall|clean install)\s+(?:server\s+)?([\w-]+)/i) || text.match(/server\s+([\w-]+)/i)
                     if (!nm) { await reply('Usage: reinstall server atassa'); return }
-                    await react('🔧')
-                    const r = await bh.reinstallServer(nm[1])
-                    await reply(r.success ? r.output : 'Error: ' + r.error)
+                    await react('❌')
+                    await reply('Reinstall is not available through the BeraHost API. To refresh a deployment, stop it and start it again, or delete it and deploy fresh.')
                     return
                 }
 
@@ -969,8 +1478,12 @@ const handleMessage = async (conn, rawMsg) => {
                     const nm = text.match(/(?:suspend|disable|freeze)\s+(?:server\s+)?([\w-]+)/i)
                     if (!nm) { await reply('Usage: suspend server atassa'); return }
                     await react('🚫')
-                    const r = await bh.suspendServer(nm[1])
-                    await reply(r.success ? r.output : 'Error: ' + r.error)
+                    const list = await bh.listDeployments()
+                    const deps = list?.deployments || list?.data || []
+                    const dep = deps.find(d => String(d.id) === nm[1] || String(d.botName || d.name || d.botId || '').toLowerCase() === nm[1].toLowerCase())
+                    if (!dep) { await reply('No deployment matches "' + nm[1] + '".'); return }
+                    const r = await bh.stopDeployment(dep.id)
+                    await reply(r && r.success === false ? 'Error: ' + (r.error || 'stop failed') : '⏸️ Suspended (stopped): ' + (dep.botName || dep.name || dep.id))
                     return
                 }
 
@@ -980,8 +1493,12 @@ const handleMessage = async (conn, rawMsg) => {
                     const nm = text.match(/(?:unsuspend|enable|restore)\s+(?:server\s+)?([\w-]+)/i)
                     if (!nm) { await reply('Usage: unsuspend server atassa'); return }
                     await react('✅')
-                    const r = await bh.unsuspendServer(nm[1])
-                    await reply(r.success ? r.output : 'Error: ' + r.error)
+                    const list = await bh.listDeployments()
+                    const deps = list?.deployments || list?.data || []
+                    const dep = deps.find(d => String(d.id) === nm[1] || String(d.botName || d.name || d.botId || '').toLowerCase() === nm[1].toLowerCase())
+                    if (!dep) { await reply('No deployment matches "' + nm[1] + '".'); return }
+                    const r = await bh.startDeployment(dep.id)
+                    await reply(r && r.success === false ? 'Error: ' + (r.error || 'start failed') : '▶️ Resumed (started): ' + (dep.botName || dep.name || dep.id))
                     return
                 }
 
@@ -993,9 +1510,8 @@ const handleMessage = async (conn, rawMsg) => {
                     const cpu  = text.match(/(\d{1,4})\s*%?\s*cpu/i)
                     const disk = text.match(/(\d{3,6})\s*mb?\s*disk/i)
                     if (!nm) { await reply('Usage: upgrade server atassa 1024MB RAM 200% CPU'); return }
-                    await react('⬆️')
-                    const r = await bh.updateResources(nm[1], { ramMB: ram?parseInt(ram[1]):undefined, cpuPercent: cpu?parseInt(cpu[1]):undefined, diskMB: disk?parseInt(disk[1]):undefined })
-                    await reply(r.success ? r.output : 'Error: ' + r.error)
+                    await react('❌')
+                    await reply('Changing a deployment\'s RAM/CPU/disk is not available through the BeraHost API.')
                     return
                 }
 
@@ -1005,9 +1521,8 @@ const handleMessage = async (conn, rawMsg) => {
                     const nm = text.match(/(?:on|in)\s+(?:server\s+)?([\w-]+)/i)
                     const cm = text.match(/(?:run|send|command)\s+"([^"]+)"/i) || text.match(/(?:run|send|command)\s+([^\s].+)$/i)
                     if (!nm || !cm) { await reply('Usage: run command "npm restart" on server atassa'); return }
-                    await react('💻')
-                    const r = await bh.sendConsoleCommand(nm[1], cm[1])
-                    await reply(r.success ? r.output : 'Error: ' + r.error)
+                    await react('❌')
+                    await reply('Console commands are not available through the BeraHost API — the API exposes deployments, logs and metrics only.')
                     return
                 }
 
@@ -1017,11 +1532,13 @@ const handleMessage = async (conn, rawMsg) => {
                     const nm = text.match(/(?:server|bot|info|details|config)\s+([\w-]+)/i)
                     if (!nm) { await reply('Usage: server info atassa'); return }
                     await react('ℹ️')
-                    const r = await bh.getServerConfig(nm[1])
-                    if (r.success) {
-                        const envStr = Object.entries(r.environment||{}).slice(0,8).map(([k,v])=>k+'='+(v||'').toString().slice(0,30)).join('\n')
-                        await reply(r.name + ' (ID '+r.id+')\nStatus: ' + r.status + '\nRAM: ' + r.limits?.memory + 'MB | CPU: ' + r.limits?.cpu + '% | Disk: ' + r.limits?.disk + 'MB\n\nENV:\n' + envStr)
-                    } else { await reply('Error: ' + r.error) }
+                    const list = await bh.listDeployments()
+                    const deps = list?.deployments || list?.data || []
+                    const dep = deps.find(d => String(d.id) === nm[1] || String(d.botName || d.name || d.botId || '').toLowerCase() === nm[1].toLowerCase())
+                    if (!dep) { await reply('No deployment matches "' + nm[1] + '".'); return }
+                    const g = await bh.getDeployment(dep.id)
+                    const d = g?.deployment || g?.data || g
+                    await reply(bh.fmtDeploy(d))
                     return
                 }
 
@@ -1111,29 +1628,13 @@ const handleMessage = async (conn, rawMsg) => {
                     await reply(r.success ? r.output : 'Error: ' + r.error)
                     return
                 }
-                if (intent === 'bh_coins') {
-                    if (!isOwner) { await reply('Owner only.'); return }
-                    const bhr = require('../Library/actions/berahost')
-                    await react('🪙')
-                    const r = await bhr.getCoins()
-                    await reply(r.success ? '🪙 Balance: ' + r.balance + ' coins' : 'Error: ' + r.error)
-                    return
-                }
-                if (intent === 'bh_claim_coins') {
-                    if (!isOwner) { await reply('Owner only.'); return }
-                    const bhr = require('../Library/actions/berahost')
-                    await react('🪙')
-                    const r = await bhr.claimDailyCoins()
-                    await reply(r.success ? '✅ ' + r.output : 'Error: ' + r.error)
-                    return
-                }
                 if (intent === 'bh_plans') {
                     const bhr = require('../Library/actions/berahost')
                     await react('📦')
                     const r = await bhr.getPlans()
                     if (!r.success) { await reply('Error: ' + r.error); return }
-                    const rows = r.plans.map(p => (p.id||'?') + '. ' + (p.label||p.name||'?') + ' — ' + (p.price||p.cost||'?')).join('\n')
-                    await reply('BeraHost Plans:\n' + rows)
+                    const rows = (r.plans || []).map(p => '• *' + (p.name || p.id) + '* — ' + (p.priceKes === 0 ? 'Free' : 'KES ' + p.priceKes + '/month') + ' · ' + (p.botLimit ?? p.maxBots ?? '?') + ' bot(s), ' + (p.webLimit ?? p.maxWebApps ?? '?') + ' web app(s)').join('\n')
+                    await reply('📦 *BeraHost Plans* (subscriptions — pay via PayHero checkout on the BeraHost dashboard):\n' + rows)
                     return
                 }
                 if (intent === 'bh_list_bots') {
@@ -1158,18 +1659,14 @@ const handleMessage = async (conn, rawMsg) => {
                         // Apply fancy font if requested
                         let finalName = rawName
                         if (/fancy|exceptional|stylish|cool|unicode|special/i.test(text)) {
-                            const { toFancy } = require('../Library/actions/fancy').default || require('../Library/actions/fancy') || {}
-                            if (typeof toFancy === 'function') finalName = toFancy(rawName)
-                            else {
-                                // Manual fancy: bold italic unicode
-                                const bold = s => [...s].map(c => {
-                                    const code = c.charCodeAt(0)
-                                    if (code >= 65 && code <= 90) return String.fromCodePoint(code - 65 + 0x1D400)
-                                    if (code >= 97 && code <= 122) return String.fromCodePoint(code - 97 + 0x1D41A)
-                                    return c
-                                }).join('')
-                                finalName = bold(rawName)
-                            }
+                            // Built-in fancy styling: bold unicode
+                            const bold = s => [...s].map(c => {
+                                const code = c.charCodeAt(0)
+                                if (code >= 65 && code <= 90) return String.fromCodePoint(code - 65 + 0x1D400)
+                                if (code >= 97 && code <= 122) return String.fromCodePoint(code - 97 + 0x1D41A)
+                                return c
+                            }).join('')
+                            finalName = bold(rawName)
                         }
                         try {
                             await react('✏️')
@@ -1347,16 +1844,6 @@ const handleMessage = async (conn, rawMsg) => {
                     return
                 }
 
-                if (intent === 'delete_msg') {
-                    const quoted = m.quoted
-                    if (!quoted) { await reply('❓ Quote the message you want me to delete.'); return }
-                    try {
-                        await conn.sendMessage(chat, { delete: quoted.key })
-                        await react('🗑️')
-                    } catch(e) { await reply('❌ Could not delete: ' + e.message + ' (I may not be admin or it may be too old)') }
-                    return
-                }
-
                 if (intent === 'warn_user' && m.isGroup) {
                     if (!isAdmin) { await reply('❌ I need admin rights to warn members.'); return }
                     const mentions = m.message?.extendedTextMessage?.contextInfo?.mentionedJid || []
@@ -1412,27 +1899,93 @@ const handleMessage = async (conn, rawMsg) => {
                     return
                 }
 
-                // ══ AGENT: CODE EXECUTION ═══════════════════════════════════════
+                // ══ AGENT: CODE EXECUTION (uses evaljs.js plugin) ═══════════════
                 if (intent === 'js_eval') {
-                    if (!isOwner) { await reply('❌ Code execution is owner-only.'); return }
-                    const codeMatch = text.match(/[```]{1,3}(?:js|javascript)?\s*([\s\S]+?)[```]{1,3}/) ||
-                                      text.match(/(?:run|eval|execute)\s+(?:this\s+)?(?:code|js|javascript)?[:\s]+(.+)/is)
+                    if (!isOwner && !isSudo) { await reply('❌ Code execution is owner/sudo only.'); return }
+                    // Match code block, OR explicit "eval code: ...", OR bare "eval <expr>"
+                    const codeMatch = text.match(/```(?:js|javascript)?\s*([\s\S]+?)```/) ||
+                                      text.match(/(?:run|eval|execute)\s+(?:this\s+)?(?:code|js|javascript)[:\s]+(.+)/is) ||
+                                      text.match(/(?:eval|execute|run)\s+([\s\S]+)/i)
                     const code = codeMatch ? codeMatch[1].trim() : null
-                    if (!code) { await reply('❓ Provide the code to run, e.g.:\n*Bera run: console.log("hello")*'); return }
+                    if (!code) { await reply('❓ Provide the JS code to run.\nExamples:\n• *bera eval sock.user*\n• *bera eval: require("fs").readdirSync("Plugins").length*'); return }
                     try {
-                        await react('⚙️')
-                        const sandbox = { conn, m, chat, text, reply, console: { log: (...a) => a.join(' '), error: (...a) => a.join(' ') }, require, global, process: { env: process.env } }
-                        const result  = await new Promise((res, rej) => {
-                            try {
-                                const fn = new Function(...Object.keys(sandbox), '"use strict"; return (async()=>{ ' + code + ' })()')
-                                fn(...Object.values(sandbox)).then(res).catch(rej)
-                            } catch(e) { rej(e) }
-                        })
-                        const out = result !== undefined ? String(result).slice(0, 2000) : '✅ (no return value)'
-                        await reply('╭══〘 *⚙️ JS OUTPUT* 〙═⊷\n' + out.split('\n').slice(0,30).map(l=>'┃ '+l).join('\n') + '\n╰══════════════════⊷')
-                    } catch(e) {
-                        await reply('❌ *Error:* ' + e.message.slice(0,500))
-                    }
+                        const evalPlugin = require('../Plugins/evaljs')
+                        const extCtx = {
+                            conn, jid: chat, from: sender, reply, react,
+                            isOwner: isOwner || isSudo,
+                            isAdmin, isGroup: m.isGroup,
+                            groupId: m.isGroup ? chat : null,
+                            mentionedJid: m.message?.extendedTextMessage?.contextInfo?.mentionedJid || [],
+                            contextInfo:  m.msg?.contextInfo || m.message?.extendedTextMessage?.contextInfo || {},
+                            safeSend: (j, c, o) => conn.sendMessage(j, c, o || {}),
+                            sender, prefix,
+                        }
+                        // Pass code as a single element so args.join(' ') reconstructs it intact
+                        await evalPlugin.run(conn, m, [code], extCtx)
+                    } catch(e) { await react('❌'); await reply('❌ Eval error: ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: PROFILE PICTURE (uses spp.js plugin) ══════════════════
+                if (intent === 'get_pfp') {
+                    try {
+                        const sppPlugin = require('../Plugins/spp')
+                        const target = m.mentionedJid?.[0] || m.message?.extendedTextMessage?.contextInfo?.mentionedJid?.[0] || m.quoted?.sender || sender
+                        const extCtx = {
+                            conn, jid: chat, from: sender, reply, react, isOwner, isAdmin, isGroup: m.isGroup,
+                            groupId: m.isGroup ? chat : null, mentionedJid: m.mentionedJid || [],
+                            contextInfo: m.msg?.contextInfo || {},
+                            safeSend: (j, c, o) => conn.sendMessage(j, c, o || {}), sender, prefix,
+                        }
+                        await sppPlugin.run(conn, m, [target], extCtx)
+                    } catch(e) { await react('❌'); await reply('❌ Profile pic error: ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: OCR (uses ocr2.js plugin) ═════════════════════════════
+                if (intent === 'ocr_img') {
+                    try {
+                        const ocrPlugin = require('../Plugins/ocr2')
+                        const extCtx = {
+                            conn, jid: chat, from: sender, reply, react, isOwner, isAdmin, isGroup: m.isGroup,
+                            groupId: m.isGroup ? chat : null, mentionedJid: m.mentionedJid || [],
+                            contextInfo: m.msg?.contextInfo || {},
+                            safeSend: (j, c, o) => conn.sendMessage(j, c, o || {}), sender, prefix,
+                        }
+                        await ocrPlugin.run(conn, m, [], extCtx)
+                    } catch(e) { await react('❌'); await reply('❌ OCR error: ' + e.message) }
+                    return
+                }
+
+                // ══ AGENT: VIEW-ONCE REVEAL (uses vv.js plugin) ══════════════════
+                if (intent === 'view_once') {
+                    try {
+                        const vvPlugin = require('../Plugins/vv')
+                        const extCtx = {
+                            conn, jid: chat, from: sender, reply, react, isOwner, isAdmin, isGroup: m.isGroup,
+                            groupId: m.isGroup ? chat : null, mentionedJid: m.mentionedJid || [],
+                            contextInfo: m.msg?.contextInfo || {},
+                            safeSend: (j, c, o) => conn.sendMessage(j, c, o || {}), sender, prefix,
+                        }
+                        await vvPlugin.run(conn, m, [], extCtx)
+                    } catch(e) { await react('❌'); await reply('❌ View-once error: ' + e.message) }
+                    return
+                }
+
+
+                // ══ AGENT: WA PROFILE INFO (uses whatsappprofile.js plugin) ══════
+                if (intent === 'wa_profile') {
+                    try {
+                        const profilePlugin = require('../Plugins/whatsappprofile')
+                        const target = m.mentionedJid?.[0] || m.message?.extendedTextMessage?.contextInfo?.mentionedJid?.[0] || m.quoted?.sender || sender
+                        const extCtx = {
+                            conn, jid: chat, from: sender, reply, react, isOwner, isAdmin, isGroup: m.isGroup,
+                            groupId: m.isGroup ? chat : null, mentionedJid: m.mentionedJid || [],
+                            contextInfo: m.msg?.contextInfo || {},
+                            safeSend: (j, c, o) => conn.sendMessage(j, c, o || {}), sender, prefix,
+                        }
+                        await profilePlugin.run(conn, m, [target], extCtx)
+                    } catch(e) { await react('❌'); await reply('❌ Profile error: ' + e.message) }
                     return
                 }
 
@@ -1502,20 +2055,12 @@ const handleMessage = async (conn, rawMsg) => {
                     const query  = queryM ? queryM[1].trim() : text
                     try {
                         await react('🎵')
-                        const axios = require('axios')
-                        const { downloadAudio } = require('../Library/actions/music')
-                        const sr = await axios.get('https://apis.xwolf.space/api/search/yt?q=' + encodeURIComponent(query), { timeout: 12000 })
-                        const results = sr.data?.result || sr.data?.data || sr.data?.results || []
-                        if (!results.length) { await reply('❌ No results for "' + query + '". Try: *.play ' + query + '*'); return }
-                        const song = results[0]
-                        const songUrl = song.url || ('https://youtu.be/' + song.id)
-                        await reply('🎵 Found: *' + (song.title || query) + '*\n⏳ Downloading audio...')
-                        const dl = await downloadAudio(songUrl)
-                        if (dl.success && (dl.url || dl.audioUrl)) {
-                            if (dl.thumbnail) await conn.sendMessage(chat, { image: { url: dl.thumbnail }, caption: 'Now Playing: ' + (song.title || query) }).catch(() => {})
-                            await conn.sendMessage(chat, { audio: { url: dl.url || dl.audioUrl }, mimetype: 'audio/mpeg', fileName: (song.title || query) + '.mp3' }, { quoted: m })
-                            await react('✅')
-                        } else { await reply('❌ Could not download audio. Try: *.play ' + query + '*') }
+                        const { searchAndDownload } = require('../Library/actions/music')
+                        const result = await searchAndDownload(query)
+                        if (!result.success) { await reply('❌ No results found for: *' + query + '*\nTry: *.play ' + query + '*'); return }
+                        if (result.thumbnail) await conn.sendMessage(chat, { image: { url: result.thumbnail }, caption: '🎵 *' + (result.title || query) + '*' + (result.channel ? '\n👤 ' + result.channel : '') }).catch(() => {})
+                        await conn.sendMessage(chat, { audio: { url: result.audioUrl }, mimetype: 'audio/mpeg', fileName: (result.title || query) + '.mp3' }, { quoted: m })
+                        await react('✅')
                     } catch(e) { await reply('❌ Music error: ' + e.message + '. Try: *.play ' + query + '*') }
                     return
                 }
@@ -1523,39 +2068,42 @@ const handleMessage = async (conn, rawMsg) => {
                 if (intent === 'image_gen') {
                     const descM = text.match(/(?:generate|create|make|draw|paint)\s+(?:an?\s+)?(?:image|photo|picture|art|pic)?\s+(?:of\s+)?(.+)/i)
                     const desc  = descM ? descM[1].trim() : text
+                    await reply('❌ Image generation is currently disabled because no verified Xcasper image-generation endpoint is available.')
+                    return
+                }
+
+                if (intent === 'set_language') {
+                    const { parseLanguageChange, saveLanguagePreference } = require('../Library/actions/language-routing')
+                    const request = parseLanguageChange(text)
+                    if (!request) {
+                        await reply('I can set English, Swahili, Sheng, or Auto. Try: “change my reply language to English”.')
+                        return
+                    }
+                    if (!global.db?.data) {
+                        await reply('❌ I could not save that preference because the database is not ready.')
+                        return
+                    }
                     try {
-                        await react('🎨')
-                        const axios = require('axios')
-                        // Try Gifted Tech image endpoints (primary) → Pollinations last resort
-                        const IMG_ENDPOINTS = [
-                            'https://api.giftedtech.co.ke/api/ai/fluximg',
-                            'https://api.giftedtech.co.ke/api/ai/deepimg',
-                            'https://api.giftedtech.co.ke/api/ai/txt2img',
-                            'https://api.giftedtech.co.ke/api/ai/magicstudio',
-                        ]
-                        let imgUrl = null
-                        for (const endpoint of IMG_ENDPOINTS) {
-                            try {
-                                const r = await axios.get(endpoint, { params: { apikey: 'gifted', prompt: desc }, timeout: 30000 })
-                                const url = r.data?.result || r.data?.url || r.data?.image || r.data?.imageUrl
-                                if (url && typeof url === 'string' && url.startsWith('http')) { imgUrl = url; break }
-                            } catch {}
-                        }
-                        if (!imgUrl) {
-                            const seed = Math.floor(Math.random()*99999)
-                            imgUrl = 'https://image.pollinations.ai/prompt/' + encodeURIComponent(desc) + '?seed=' + seed + '&width=1024&height=1024&nologo=true'
-                        }
-                        await conn.sendMessage(chat, { image: { url: imgUrl }, caption: '🎨 *' + desc + '*' }, { quoted: m })
-                        await react('✅')
-                    } catch(e) { await reply('❌ Image gen error: ' + e.message) }
+                        await saveLanguagePreference(global.db, sender, request.language)
+                        const labels = { en: 'English', sw: 'Swahili', sheng: 'Sheng', auto: 'Auto' }
+                        await reply(`✅ Reply language saved as *${labels[request.language]}*.`)
+                    } catch (error) {
+                        console.error('[LANGUAGE] Preference save failed:', error.message)
+                        await reply('❌ I could not save your language preference. Please try again.')
+                    }
                     return
                 }
 
                 if (intent === 'translate') {
-                    const langM = text.match(/translate\s+(?:to\s+)?([a-z]{2,20})\s*[:\-]?\s*(.+)/i) ||
-                                  text.match(/translate\s+(.+)\s+(?:to|in)\s+([a-z]{2,20})/i)
-                    const toLang = langM ? (langM[2]||langM[1]).trim() : 'en'
-                    const toTrans = langM ? (langM[2] ? langM[2] : text) : text
+                    const { parseTranslationRequest } = require('../Library/actions/language-routing')
+                    const parsed = parseTranslationRequest(text)
+                    const targetCodes = { english: 'en', en: 'en', swahili: 'sw', kiswahili: 'sw', sw: 'sw', french: 'fr', fr: 'fr', spanish: 'es', es: 'es', german: 'de', de: 'de', arabic: 'ar', ar: 'ar', italian: 'it', it: 'it', portuguese: 'pt', pt: 'pt', chinese: 'zh', zh: 'zh', japanese: 'ja', ja: 'ja', hindi: 'hi', hi: 'hi' }
+                    if (!parsed?.text || !targetCodes[parsed.target]) {
+                        await reply('❓ Usage: “translate hello to French” or “translate to English: hello”.')
+                        return
+                    }
+                    const toLang = targetCodes[parsed.target]
+                    const toTrans = parsed.text
                     try {
                         await react('🌍')
                         const r = await require('../Library/actions/agent').httpRequest({ method:'GET', url:'https://api.mymemory.translated.net/get?q='+encodeURIComponent(toTrans)+'&langpair=auto|'+toLang })
@@ -1608,6 +2156,70 @@ const handleMessage = async (conn, rawMsg) => {
                     return
                 }
 
+                // ══ WEB SCRAPE — extract text content from any URL ════════════
+                if (intent === 'web_scrape') {
+                    const urlM = text.match(/(https?:\/\/[^\s]+)/)
+                    if (!urlM) { await reply('❓ Include the URL to scrape.\nExample: *agent scrape https://example.com*'); return }
+                    try {
+                        await react('🌐')
+                        await reply('⏳ Fetching page content...')
+                        const r = await agent.webScrape(urlM[1])
+                        if (!r.success) { await reply('❌ Failed to fetch: ' + r.error); return }
+                        const preview = r.text.slice(0, 1500).replace(/\n{3,}/g, '\n\n')
+                        await reply(
+                            '╭══〘 *🌐 WEB SCRAPE* 〙═⊷\n' +
+                            '┃ 🔗 ' + r.url.slice(0, 70) + '\n' +
+                            '┃ 📛 ' + (r.title || 'No title') + '\n' +
+                            '┃ 📄 ' + r.length + ' chars extracted\n' +
+                            '┃\n' +
+                            fmt(preview) + '\n' +
+                            '╰══════════════════⊷'
+                        )
+                    } catch(e) { await react('❌'); await reply('❌ Scrape failed: ' + e.message) }
+                    return
+                }
+
+                // ══ SCREENSHOT WEBSITE — fetch and summarise a webpage ════════
+                if (intent === 'ss_web') {
+                    const urlM2 = text.match(/(https?:\/\/[^\s]+)/)
+                    if (!urlM2) { await reply('❓ Include the URL.\nExample: *agent screenshot https://example.com*'); return }
+                    try {
+                        await react('📸')
+                        await reply('⏳ Fetching page...')
+                        const r = await agent.webScrape(urlM2[1])
+                        if (!r.success) { await reply('❌ Failed: ' + r.error); return }
+                        // Extract meaningful content sections
+                        const headings = (r.text.match(/[A-Z][^.!?\n]{20,80}/g) || []).slice(0, 8).join('\n')
+                        const preview  = headings || r.text.slice(0, 800)
+                        await reply(
+                            '╭══〘 *📸 PAGE CONTENT* 〙═⊷\n' +
+                            '┃ 🔗 ' + r.url.slice(0, 70) + '\n' +
+                            '┃ 📛 *' + (r.title || 'No title') + '*\n' +
+                            '┃\n' +
+                            fmt(preview) + '\n' +
+                            '╰══════════════════⊷'
+                        )
+                    } catch(e) { await react('❌'); await reply('❌ Failed: ' + e.message) }
+                    return
+                }
+
+                // ══ SSL CERTIFICATE CHECK ═════════════════════════════════════
+                if (intent === 'ssl_check') {
+                    const domainMssl = text.match(/(?:ssl|cert(?:ificate)?)\s+(?:check|info|expires?)?\s*(?:for\s+)?(\S+)/i)
+                        || text.match(/([\w-]+\.[a-zA-Z]{2,})/)
+                    if (!domainMssl) { await reply('❓ Include a domain.\nExample: *agent ssl check google.com*'); return }
+                    try {
+                        await react('🔒')
+                        const r = await agent.sslCheck(domainMssl[1])
+                        await reply(
+                            '╭══〘 *🔒 SSL CHECK* 〙═⊷\n' +
+                            fmt(r.output || r.error || 'No info') + '\n' +
+                            '╰══════════════════⊷'
+                        )
+                    } catch(e) { await react('❌'); await reply('❌ SSL check failed: ' + e.message) }
+                    return
+                }
+
                 if (intent === 'url_check') {
                     const urlM = text.match(/(https?:\/\/[^\s]+|www\.[^\s]+)/)
                     const url  = urlM ? urlM[1] : null
@@ -1639,480 +2251,21 @@ const handleMessage = async (conn, rawMsg) => {
                     const query  = queryM ? queryM[1].trim() : text
                     try {
                         await react('🔍')
-                        const agent = require('../Library/actions/agent')
-                        const r = await agent.webScrape('https://duckduckgo.com/html/?q=' + encodeURIComponent(query))
-                        const snippets = (r.text||'').match(/class="result__snippet">([^<]+)</g)
-                        if (snippets && snippets.length) {
-                            const results = snippets.slice(0,4).map((s,i) => (i+1)+'. ' + s.replace(/class="[^"]+">|<\/[^>]+>/g,'').trim()).join('\n')
-                            await reply('╭══〘 *🔍 SEARCH: ' + query.slice(0,30) + '* 〙═⊷\n' + results.split('\n').map(l=>'┃ '+l).join('\n') + '\n╰══════════════════⊷')
+                        // Real provider chain (SearxNG → Brave → DuckDuckGo
+                        // Instant Answer) with the central search card (§17/§21),
+                        // instead of scraping DuckDuckGo HTML into a custom card.
+                        const { webSearch } = require('../Library/actions/web-search')
+                        const { formatSearchCard } = require('../Library/lib/bera-card')
+                        const res = await webSearch(query)
+                        if (res.success && res.results?.length) {
+                            await reply(formatSearchCard(query, res.results))
                         } else {
-                            await reply('❌ No results found for *' + query + '*')
+                            await reply(`❌ No results found for *${query}*${res.error ? `\n${res.error}` : ''}`)
                         }
                     } catch(e) { await reply('❌ Search failed: ' + e.message) }
                     return
                 }
 
-
-                // ══ AGENT: USER INFO ══════════════════════════════════════════
-                if (intent === 'user_info') {
-                    const mentions = m.message?.extendedTextMessage?.contextInfo?.mentionedJid || []
-                    const target = mentions[0] || m.quoted?.sender || null
-                    if (!target) { await reply('❓ Mention a user. E.g: *Bera get info on @bruce*'); return }
-                    try {
-                        await react('👤')
-                        const jid = target.includes('@') ? target : target + '@s.whatsapp.net'
-                        const number = jid.split('@')[0]
-                        const [exists] = await conn.onWhatsApp(jid).catch(() => [null])
-                        const status  = await conn.fetchStatus(jid).catch(() => null)
-                        const ppUrl   = await conn.profilePictureUrl(jid, 'image').catch(() => null)
-                        const name    = conn.contacts?.[jid]?.name || conn.contacts?.[jid]?.notify || number
-                        const msg =
-                            '╭══〘 *👤 USER INFO* 〙═⊷\n' +
-                            '┃ 📱 Number: *+' + number + '*\n' +
-                            '┃ 🪪 Name: *' + name + '*\n' +
-                            '┃ ✅ On WhatsApp: *' + (exists?.exists ? 'Yes' : 'Unknown') + '*\n' +
-                            (status?.status ? '┃ 💬 About: _' + String(status.status).slice(0, 100) + '_\n' : '') +
-                            '╰══════════════════⊷'
-                        if (ppUrl) {
-                            await conn.sendMessage(chat, { image: { url: ppUrl }, caption: msg }, { quoted: m })
-                        } else {
-                            await reply(msg)
-                        }
-                        await react('✅')
-                    } catch(e) { await reply('❌ ' + e.message) }
-                    return
-                }
-
-                // ══ AGENT: SEND TO DM ══════════════════════════════════════════
-                if (intent === 'send_dm') {
-                    const quoted = m.quoted
-                    if (!quoted) { await reply('❓ Quote a message/image and say: *Bera send this to my DM*'); return }
-                    try {
-                        await react('📩')
-                        const senderJid = m.sender || sender
-                        const qMime = quoted.mimetype || quoted.message?.imageMessage ? 'image' :
-                                      quoted.message?.videoMessage ? 'video' : 'text'
-                        if (qMime === 'image' || quoted.mimetype?.includes('image') || quoted.message?.imageMessage) {
-                            const buf = await conn.downloadMediaMessage({ key: quoted.key, message: quoted.message })
-                            await conn.sendMessage(senderJid, { image: buf, caption: quoted.text || quoted.caption || '📸 Sent via Bera Bot' })
-                        } else if (qMime === 'video' || quoted.mimetype?.includes('video') || quoted.message?.videoMessage) {
-                            const buf = await conn.downloadMediaMessage({ key: quoted.key, message: quoted.message })
-                            await conn.sendMessage(senderJid, { video: buf, caption: quoted.text || quoted.caption || '🎬 Sent via Bera Bot' })
-                        } else if (quoted.text || quoted.body) {
-                            await conn.sendMessage(senderJid, { text: (quoted.text || quoted.body) + '\n\n_Forwarded via Bera Bot_' })
-                        } else {
-                            await reply('❓ I can only forward images, videos, or text to your DM.')
-                            return
-                        }
-                        await reply('✅ Sent to your DM!')
-                        await react('✅')
-                    } catch(e) { await reply('❌ ' + e.message) }
-                    return
-                }
-
-                // ══ AGENT: PRIVATE / PUBLIC MODE ══════════════════════════════
-                if (intent === 'private_mode') {
-                    if (!isOwner) { await reply('❌ Only the owner can change access mode.'); return }
-                    try {
-                        await react('🔒')
-                        if (!global.db?.data?.settings) global.db.data.settings = {}
-                        global.db.data.settings.privateMode = true
-                        await global.db?.write?.()
-                        await reply('🔒 *Private mode activated!*\nOnly you (the owner) can now interact with me. Everyone else will be ignored.')
-                    } catch(e) { await reply('❌ ' + e.message) }
-                    return
-                }
-                if (intent === 'public_mode') {
-                    if (!isOwner) { await reply('❌ Only the owner can change access mode.'); return }
-                    try {
-                        await react('🔓')
-                        if (!global.db?.data?.settings) global.db.data.settings = {}
-                        global.db.data.settings.privateMode = false
-                        await global.db?.write?.()
-                        await reply('🔓 *Public mode activated!*\nEveryone can now interact with me again.')
-                    } catch(e) { await reply('❌ ' + e.message) }
-                    return
-                }
-
-                // ══ AGENT: POST TO STATUS ══════════════════════════════════════
-                if (intent === 'post_status') {
-                    if (!isOwner) { await reply('❌ Only the owner can post to status.'); return }
-                    const quoted = m.quoted
-                    try {
-                        await react('📢')
-                        const contacts = Object.keys(conn.contacts || {}).filter(j => j.includes('@s.whatsapp.net') && j !== conn.user?.id)
-                        const statusJidList = [conn.user?.id, ...contacts.slice(0, 500)].filter(Boolean)
-                        if (quoted && (quoted.mimetype?.includes('image') || quoted.message?.imageMessage)) {
-                            const buf = await conn.downloadMediaMessage({ key: quoted.key, message: quoted.message })
-                            const caption = text.replace(/^(bera|agent)[\s,:.]+/i,'').replace(/\b(post|send|upload|put|share|update)\b.{0,15}\b(status|story)\b/gi,'').replace(/^\s*(this|the\s+image|image)?\s*/i,'').trim()
-                            await conn.sendMessage('status@broadcast', { image: buf, caption: caption || undefined }, { statusJidList })
-                            await reply('✅ *Image posted to your WhatsApp Status!* 🎉')
-                        } else if (quoted && (quoted.mimetype?.includes('video') || quoted.message?.videoMessage)) {
-                            const buf = await conn.downloadMediaMessage({ key: quoted.key, message: quoted.message })
-                            const caption = text.replace(/^(bera|agent)[\s,:.]+/i,'').replace(/\b(post|send|upload|put|share|update)\b.{0,15}\b(status|story)\b/gi,'').replace(/^\s*(this|the\s+video|video)?\s*/i,'').trim()
-                            await conn.sendMessage('status@broadcast', { video: buf, caption: caption || undefined }, { statusJidList })
-                            await reply('✅ *Video posted to your WhatsApp Status!* 🎉')
-                        } else {
-                            const statusText = (quoted?.text || quoted?.body || text.replace(/^(bera|agent)[\s,:.]+/i,'').replace(/\b(post|send|upload|put|share|update)\b.{0,15}\b(this\s+)?(text\s+)?(?:to\s+)?(?:my\s+)?(?:groups?\s+)?(?:status|story)\b/gi,'').replace(/^\s*(this|the\s+text|text)?\s*/i,'').trim())
-                            if (!statusText || statusText.length < 2) { await reply('❓ Provide text to post. E.g: *Bera post "Hello world!" to my status*'); return }
-                            await conn.sendMessage('status@broadcast', { text: statusText }, { statusJidList })
-                            await reply('✅ *Text posted to your WhatsApp Status!* 🎉')
-                        }
-                        await react('✅')
-                    } catch(e) { await reply('❌ Status post failed: ' + e.message) }
-                    return
-                }
-
-                // ══ AGENT: LYRICS ════════════════════════════════════════════
-                if (intent === 'lyrics' || intent === 'lyrics2') {
-                    const qM = text.match(/(?:lyrics?|words?)\s+(?:for|of|to)?\s*(.+)/i) ||
-                                text.match(/(?:find|get|show|give)\s+(?:me\s+)?(?:the\s+)?lyrics?\s+(?:for|of|to)?\s*(.+)/i)
-                    const q = qM ? qM[1].trim() : text.replace(/^.*?(lyrics?|words?)\s*/i,'').trim() || text
-                    try {
-                        await react('🎼')
-                        const axios = require('axios')
-                        const r = await axios.get('https://api.giftedtech.co.ke/api/search/lyrics?apikey=gifted&songname=' + encodeURIComponent(q), { timeout: 15000 })
-                        const lyr = r.data?.result?.lyrics || r.data?.lyrics || r.data?.result
-                        if (lyr) {
-                            const title = r.data?.result?.title || r.data?.title || q
-                            const artist = r.data?.result?.artist || r.data?.artist || ''
-                            await reply('🎼 *' + title + (artist ? ' — ' + artist : '') + '*\n\n' + String(lyr).slice(0, 3500))
-                            await react('✅')
-                        } else { await reply('❌ Lyrics not found for *' + q + '*. Try: *.lyrics ' + q + '*') }
-                    } catch(e) { await reply('❌ Lyrics error: ' + e.message) }
-                    return
-                }
-
-                // ══ AGENT: WEATHER ════════════════════════════════════════════
-                if (intent === 'weather' || intent === 'weather2') {
-                    const locM = text.match(/weather\s+(?:in|at|for|of)?\s*([\w\s,]+?)(?:\?|$)/i) ||
-                                 text.match(/(?:what.?s|how.?s|check)\s+the\s+weather\s+(?:in|at|for)?\s*([\w\s,]+)/i)
-                    const loc  = (locM ? locM[1].trim() : 'Nairobi').replace(/^(the|a)\s+/i, '')
-                    try {
-                        await react('🌤️')
-                        const axios = require('axios')
-                        const r = await axios.get('https://wttr.in/' + encodeURIComponent(loc) + '?format=j1', { timeout: 10000 })
-                        const w = r.data?.current_condition?.[0]
-                        const area = r.data?.nearest_area?.[0]
-                        if (w) {
-                            const city = area?.areaName?.[0]?.value || loc
-                            const country = area?.country?.[0]?.value || ''
-                            await reply(
-                                '╭══〘 *🌤️ WEATHER — ' + city.toUpperCase() + '* 〙═⊷\n' +
-                                '┃ 🌡️ Temp: *' + w.temp_C + '°C* (' + w.temp_F + '°F)\n' +
-                                '┃ 💧 Humidity: *' + w.humidity + '%*\n' +
-                                '┃ 🌬️ Wind: *' + w.windspeedKmph + ' km/h*\n' +
-                                '┃ ☁️ Condition: *' + (w.weatherDesc?.[0]?.value || '?') + '*\n' +
-                                (country ? '┃ 📍 Country: ' + country + '\n' : '') +
-                                '╰══════════════════⊷'
-                            )
-                            await react('✅')
-                        } else { await reply('❌ Could not get weather for *' + loc + '*') }
-                    } catch(e) { await reply('❌ Weather error: ' + e.message) }
-                    return
-                }
-
-                // ══ AGENT: WIKIPEDIA ══════════════════════════════════════════
-                if (intent === 'wiki') {
-                    const qM = text.match(/(?:wiki(?:pedia)?|about|who\s+is|what\s+is|tell\s+me\s+about|information\s+(?:on|about))\s+(.+)/i)
-                    const q  = qM ? qM[1].trim() : text
-                    try {
-                        await react('📖')
-                        const axios = require('axios')
-                        const r = await axios.get('https://en.wikipedia.org/api/rest_v1/page/summary/' + encodeURIComponent(q), { timeout: 10000 })
-                        const d = r.data
-                        if (d?.extract) {
-                            await reply(
-                                '╭══〘 *📖 WIKIPEDIA* 〙═⊷\n' +
-                                '┃ *' + (d.title || q) + '*\n┃\n' +
-                                d.extract.slice(0, 1200).split('\n').map(l => '┃ ' + l).join('\n') +
-                                '\n╰══════════════════⊷'
-                            )
-                            await react('✅')
-                        } else { await reply('❌ No Wikipedia article found for *' + q + '*') }
-                    } catch(e) { await reply('❌ Wiki error: ' + e.message) }
-                    return
-                }
-
-                // ══ AGENT: DICTIONARY ══════════════════════════════════════════
-                if (intent === 'define' || intent === 'define2') {
-                    const wM = text.match(/(?:define|meaning\s+of|what\s+(?:does|is)\s+|dictionary\s+for)\s+([\w'-]+)/i)
-                    const w  = wM ? wM[1].trim() : text.split(/\s+/).pop()
-                    try {
-                        await react('📚')
-                        const axios = require('axios')
-                        const r = await axios.get('https://api.dictionaryapi.dev/api/v2/entries/en/' + encodeURIComponent(w), { timeout: 8000 })
-                        const entry = r.data?.[0]
-                        if (entry) {
-                            const meanings = entry.meanings?.slice(0, 3).map(m =>
-                                '*' + m.partOfSpeech + ':* ' + (m.definitions?.[0]?.definition || '')
-                            ).join('\n')
-                            await reply(
-                                '╭══〘 *📚 DEFINE: ' + w.toUpperCase() + '* 〙═⊷\n' +
-                                (entry.phonetic ? '┃ 🔊 ' + entry.phonetic + '\n┃\n' : '') +
-                                meanings.split('\n').map(l => '┃ ' + l).join('\n') + '\n' +
-                                '╰══════════════════⊷'
-                            )
-                            await react('✅')
-                        } else { await reply('❌ No definition found for *' + w + '*') }
-                    } catch(e) { await reply('❌ Dictionary error: ' + e.message) }
-                    return
-                }
-
-                // ══ AGENT: YOUTUBE DOWNLOAD ════════════════════════════════════
-                if (intent === 'yt' || intent === 'yt_audio' || intent === 'yt_video') {
-                    const urlM = text.match(/(https?:\/\/(?:www\.)?(?:youtube\.com\/watch\?v=|youtu\.be\/)([\w-]+)[^\s]*)/i)
-                    const qM   = text.match(/(?:youtube|yt)\s+(?:download|dl)?\s*(.+)/i) || text.match(/(?:download|dl)\s+(?:from\s+)?(?:youtube|yt)\s+(.+)/i)
-                    const url  = urlM ? urlM[1] : null
-                    const q    = qM ? qM[1].replace(/(https?:\/\/\S+)/g, '').trim() : null
-                    const isAudio = intent === 'yt_audio' || /\b(?:mp3|audio|music|song)\b/i.test(text)
-                    if (!url && !q) { await reply('❓ E.g: *agent youtube download Juice WRLD Legends*'); return }
-                    try {
-                        await react(isAudio ? '🎵' : '🎬')
-                        await reply('⏳ Searching and downloading...')
-                        const axios = require('axios')
-                        let dlUrl = url
-                        if (!dlUrl && q) {
-                            const sr = await axios.get('https://apis.xwolf.space/api/search/yt?q=' + encodeURIComponent(q), { timeout: 10000 }).catch(() => null)
-                            const results = sr?.data?.result || sr?.data?.data || []
-                            dlUrl = results[0]?.url || ('https://youtu.be/' + (results[0]?.id || ''))
-                        }
-                        const { downloadAudio, downloadVideo } = require('../Library/actions/music')
-                        const dl = isAudio ? await downloadAudio(dlUrl) : await downloadVideo(dlUrl)
-                        if (dl.success && (dl.url || dl.audioUrl || dl.videoUrl)) {
-                            const fileUrl = dl.url || dl.audioUrl || dl.videoUrl
-                            const title = dl.title || q || 'Download'
-                            if (dl.thumbnail) await conn.sendMessage(chat, { image: { url: dl.thumbnail }, caption: (isAudio ? '🎵 ' : '🎬 ') + title }).catch(() => {})
-                            await conn.sendMessage(chat, isAudio ?
-                                { audio: { url: fileUrl }, mimetype: 'audio/mpeg', fileName: title + '.mp3' } :
-                                { video: { url: fileUrl }, caption: title }, { quoted: m })
-                            await react('✅')
-                        } else { await reply('❌ Download failed. Try: *.ytmp3 ' + (q || url) + '*') }
-                    } catch(e) { await reply('❌ YT error: ' + e.message) }
-                    return
-                }
-
-                // ══ AGENT: TIKTOK DOWNLOAD ═════════════════════════════════════
-                if (intent === 'tiktok' || intent === 'tiktok2') {
-                    const urlM = text.match(/(https?:\/\/(?:www\.)?(?:vm\.)?tiktok\.com\/[^\s]+)/i)
-                    const url  = urlM ? urlM[1] : null
-                    if (!url) { await reply('❓ Provide a TikTok URL. E.g: *agent download tiktok https://vm.tiktok.com/xxx*'); return }
-                    try {
-                        await react('🎬')
-                        await reply('⏳ Downloading TikTok video...')
-                        const axios = require('axios')
-                        const r = await axios.get('https://api.giftedtech.co.ke/api/download/tiktok?apikey=gifted&url=' + encodeURIComponent(url), { timeout: 30000 })
-                        const v = r.data?.result || r.data
-                        if (v?.video || v?.videoUrl || v?.nowm) {
-                            await conn.sendMessage(chat, { video: { url: v.video || v.videoUrl || v.nowm }, caption: v.title || '🎬 TikTok' }, { quoted: m })
-                            await react('✅')
-                        } else { await reply('❌ Could not download TikTok. Try: *.tiktok ' + url + '*') }
-                    } catch(e) { await reply('❌ TikTok error: ' + e.message) }
-                    return
-                }
-
-                // ══ AGENT: STICKER TO IMAGE ════════════════════════════════════
-                if (intent === 'sticker_to_img') {
-                    const quotedSticker = m.quoted?.message?.stickerMessage ? m.quoted : null
-                    if (!quotedSticker) { await reply('❓ Quote a sticker and say: *Bera convert sticker to image*'); return }
-                    try {
-                        await react('🖼️')
-                        const buf = await conn.downloadMediaMessage(quotedSticker)
-                        await conn.sendMessage(chat, { image: buf, caption: '🖼️ Converted from sticker' }, { quoted: m })
-                        await react('✅')
-                    } catch(e) { await reply('❌ ' + e.message) }
-                    return
-                }
-
-                // ══ AGENT: GITHUB USER INFO ════════════════════════════════════
-                if (intent === 'github_user') {
-                    const uM = text.match(/(?:github|ghub)\s+(?:user|profile|account|info)?\s*@?([\w-]+)/i)
-                    const u  = uM ? uM[1] : null
-                    if (!u) { await reply('❓ Usage: *Bera github user torvalds*'); return }
-                    try {
-                        await react('🐙')
-                        const axios = require('axios')
-                        const r = await axios.get('https://api.github.com/users/' + u, { headers: { 'User-Agent': 'BeraBot' }, timeout: 8000 })
-                        const d = r.data
-                        await reply(
-                            '╭══〘 *🐙 GITHUB: @' + d.login + '* 〙═⊷\n' +
-                            '┃ 👤 Name: *' + (d.name || d.login) + '*\n' +
-                            '┃ 📝 Bio: ' + (d.bio || '—') + '\n' +
-                            '┃ 📦 Repos: *' + d.public_repos + '*\n' +
-                            '┃ 👥 Followers: *' + d.followers + '*\n' +
-                            '┃ 📍 Location: ' + (d.location || '—') + '\n' +
-                            '┃ 🔗 github.com/' + d.login + '\n' +
-                            '╰══════════════════⊷'
-                        )
-                        await react('✅')
-                    } catch(e) { await reply('❌ GitHub user not found: *' + u + '*') }
-                    return
-                }
-
-                // ══ AGENT: PM2 MANAGER ═════════════════════════════════════════
-                if (intent === 'pm2_list') {
-                    if (!isOwner) { await reply('❌ Owner only.'); return }
-                    try {
-                        await react('📋')
-                        const { exec } = require('child_process')
-                        const out = await new Promise(res => exec('pm2 list --no-color 2>&1', { timeout: 10000 }, (e, o) => res(o || e?.message || 'no pm2')))
-                        await reply('*📋 PM2 PROCESSES*\n' + out.slice(0, 2500))
-                    } catch(e) { await reply('❌ ' + e.message) }
-                    return
-                }
-                if (intent === 'pm2_restart') {
-                    if (!isOwner) { await reply('❌ Owner only.'); return }
-                    const nameM = text.match(/restart\s+(?:pm2\s+)?(?:process\s+)?([\w-]+)/i)
-                    const proc  = nameM ? nameM[1] : 'all'
-                    try {
-                        await react('🔄')
-                        const { exec } = require('child_process')
-                        const out = await new Promise(res => exec('pm2 restart ' + proc + ' 2>&1', { timeout: 15000 }, (e, o) => res(o || e?.message || 'done')))
-                        await reply('✅ *PM2 Restarted:* ' + proc + '\n' + out.slice(0, 500))
-                    } catch(e) { await reply('❌ ' + e.message) }
-                    return
-                }
-                if (intent === 'pm2_logs') {
-                    if (!isOwner) { await reply('❌ Owner only.'); return }
-                    const nameM  = text.match(/logs?\s+(?:of\s+|for\s+)?(?:pm2\s+)?([\w-]+)/i)
-                    const proc   = nameM ? nameM[1] : '0'
-                    const linesM = text.match(/(\d+)\s+lines?/i)
-                    const lines  = linesM ? linesM[1] : '30'
-                    try {
-                        await react('📄')
-                        const { exec } = require('child_process')
-                        const out = await new Promise(res => exec('pm2 logs ' + proc + ' --lines ' + lines + ' --nostream 2>&1', { timeout: 12000 }, (e, o) => res(o || e?.message || 'no logs')))
-                        await reply('*📄 PM2 LOGS: ' + proc + '*\n' + out.slice(-2500))
-                    } catch(e) { await reply('❌ ' + e.message) }
-                    return
-                }
-                if (intent === 'pm2_stop') {
-                    if (!isOwner) { await reply('❌ Owner only.'); return }
-                    const nameM = text.match(/stop\s+(?:pm2\s+)?(?:process\s+)?([\w-]+)/i)
-                    const proc  = nameM ? nameM[1] : null
-                    if (!proc) { await reply('❓ Usage: *Bera pm2 stop bera-ai*'); return }
-                    try {
-                        await react('⏹️')
-                        const { exec } = require('child_process')
-                        const out = await new Promise(res => exec('pm2 stop ' + proc + ' 2>&1', { timeout: 10000 }, (e, o) => res(o || e?.message || 'done')))
-                        await reply('⏹️ *PM2 Stopped:* ' + proc + '\n' + out.slice(0, 500))
-                    } catch(e) { await reply('❌ ' + e.message) }
-                    return
-                }
-
-                // ══ AGENT: SYSTEM INFO ═════════════════════════════════════════
-                if (intent === 'sys_info') {
-                    if (!isOwner) { await reply('❌ Owner only.'); return }
-                    try {
-                        await react('🖥️')
-                        const os = require('os')
-                        const { exec } = require('child_process')
-                        const disk = await new Promise(res => exec('df -h / 2>&1', { timeout: 5000 }, (e, o) => res(o || '?'))).catch(() => '?')
-                        const cpus = os.cpus()
-                        const upSec = os.uptime()
-                        const upH = Math.floor(upSec / 3600), upM = Math.floor((upSec % 3600) / 60)
-                        await reply(
-                            '╭══〘 *🖥️ SYSTEM INFO* 〙═⊷\n' +
-                            '┃ 💻 OS: *' + os.type() + ' ' + os.release() + '*\n' +
-                            '┃ 🔲 CPU: *' + cpus[0].model.trim().slice(0, 40) + '*\n' +
-                            '┃ 🔢 Cores: *' + cpus.length + '*\n' +
-                            '┃ 🧠 RAM: *' + (os.freemem() / 1024 / 1024).toFixed(0) + 'MB free / ' + (os.totalmem() / 1024 / 1024).toFixed(0) + 'MB total*\n' +
-                            '┃ ⏱️ Uptime: *' + upH + 'h ' + upM + 'm*\n' +
-                            '┃ 💾 Disk:\n┃ ' + disk.split('\n').slice(0, 3).join('\n┃ ') + '\n' +
-                            '╰══════════════════⊷'
-                        )
-                    } catch(e) { await reply('❌ ' + e.message) }
-                    return
-                }
-
-                // ══ AGENT: NPM INSTALL ═════════════════════════════════════════
-                if (intent === 'npm_install') {
-                    if (!isOwner) { await reply('❌ Owner only.'); return }
-                    const pkgM = text.match(/(?:install|npm\s+install|add\s+package)\s+([\w@/.\-]+(?:\s+[\w@/.\-]+)*)/i)
-                    const pkg  = pkgM ? pkgM[1].trim() : null
-                    if (!pkg) { await reply('❓ Usage: *Bera install express*'); return }
-                    try {
-                        await react('📦')
-                        await reply('📦 Installing *' + pkg + '*...')
-                        const { exec } = require('child_process')
-                        const out = await new Promise(res => exec('npm install ' + pkg + ' 2>&1', { timeout: 60000, cwd: process.cwd() }, (e, o, err) => res((o || '') + (err || ''))))
-                        await reply('*📦 NPM INSTALL*\n' + out.slice(0, 2000))
-                        await react('✅')
-                    } catch(e) { await reply('❌ ' + e.message) }
-                    return
-                }
-
-                // ══ AGENT: GIT CLONE ══════════════════════════════════════════
-                if (intent === 'git_clone') {
-                    if (!isOwner) { await reply('❌ Owner only.'); return }
-                    const urlM = text.match(/(https?:\/\/github\.com\/[\w.\-]+\/[\w.\-]+)/i) || text.match(/clone\s+([\w.-]+\/[\w.-]+)/i)
-                    const url  = urlM ? urlM[1] : null
-                    if (!url) { await reply('❓ Usage: *Bera clone https://github.com/user/repo*'); return }
-                    try {
-                        await react('📥')
-                        await reply('📥 Cloning *' + url + '*...')
-                        const { exec } = require('child_process')
-                        const out = await new Promise(res => exec('git clone ' + url + ' workspace/' + url.split('/').pop() + ' 2>&1', { timeout: 60000, cwd: process.cwd() }, (e, o) => res(o || e?.message || 'done')))
-                        await reply('*📥 GIT CLONE*\n' + out.slice(0, 2000))
-                        await react('✅')
-                    } catch(e) { await reply('❌ ' + e.message) }
-                    return
-                }
-
-                // ══ AGENT: FILE READ ══════════════════════════════════════════
-                if (intent === 'read_file') {
-                    if (!isOwner) { await reply('❌ Owner only.'); return }
-                    const pathM = text.match(/(?:read|cat|view|open|show|print)\s+(?:the\s+)?(?:file\s+)?([\w./\-]+\.[\w]+)/i)
-                    const filePath = pathM ? pathM[1] : null
-                    if (!filePath) { await reply('❓ Usage: *Bera read file package.json*'); return }
-                    try {
-                        await react('📄')
-                        const fsMod = require('fs')
-                        const safe = filePath.replace(/\.\./g, '')
-                        const content = fsMod.readFileSync(safe, 'utf8')
-                        await reply('*📄 FILE: ' + safe + '*\n' + content.slice(0, 3000))
-                    } catch(e) { await reply('❌ ' + e.message) }
-                    return
-                }
-
-                // ══ AGENT: CALCULATOR ══════════════════════════════════════════
-                if (intent === 'calculate') {
-                    const exprM = text.match(/(?:calculate|compute|math|what\s+is)\s*(.+)/i) || [null, text]
-                    const expr = (exprM[1] || text).replace(/^(bera|agent)\s+/i, '').replace(/[^0-9+\-*/.()%^ ]/g, ' ').trim()
-                    try {
-                        await react('🔢')
-                        const result = Function('"use strict"; return (' + expr + ')')()
-                        await reply('╭══〘 *🔢 CALCULATOR* 〙═⊷\n┃ ' + expr + '\n┃ = *' + result + '*\n╰══════════════════⊷')
-                    } catch(e) { await reply('❌ Could not calculate: *' + expr + '*') }
-                    return
-                }
-
-                // ══ AGENT: FUN ═════════════════════════════════════════════════
-                if (intent === 'fun_quote') {
-                    try {
-                        await react('💬')
-                        const axios = require('axios')
-                        const r = await axios.get('https://api.quotable.io/random', { timeout: 8000 }).catch(() => null)
-                        if (r?.data?.content) {
-                            await reply('💬 *"' + r.data.content + '"*\n\n— _' + r.data.author + '_')
-                        } else {
-                            await reply('💬 *"The best time to plant a tree was 20 years ago. The second best time is now."*\n\n— _Chinese Proverb_')
-                        }
-                    } catch(e) { await reply('❌ ' + e.message) }
-                    return
-                }
-                if (intent === 'fun_coin') {
-                    await react('🪙')
-                    await reply('╭══〘 *🪙 COIN FLIP* 〙═⊷\n┃ Result: *' + (Math.random() < 0.5 ? 'HEADS 🪙' : 'TAILS 🪙') + '*\n╰══════════════════⊷')
-                    return
-                }
-                if (intent === 'fun_dice') {
-                    await react('🎲')
-                    const roll = Math.floor(Math.random() * 6) + 1
-                    const faces = ['', '⚀', '⚁', '⚂', '⚃', '⚄', '⚅']
-                    await reply('╭══〘 *🎲 DICE ROLL* 〙═⊷\n┃ Result: *' + roll + '* ' + faces[roll] + '\n╰══════════════════⊷')
-                    return
-                }
 
                 // ══ GROUP: LINK ═══════════════════════════════════════════════
                 if (intent === 'group_link' && m.isGroup) {
@@ -2226,19 +2379,7 @@ const handleMessage = async (conn, rawMsg) => {
                     return
                 }
 
-                if (intent === 'group_poll' && m.isGroup) {
-                    const pollM   = text.match(/(?:poll|vote)[:\s]+(.+)/i)
-                    const rawPoll = pollM ? pollM[1] : text
-                    const parts   = rawPoll.split(/[,|]/)
-                    const question = parts[0].trim()
-                    const options  = parts.slice(1).map(o=>o.trim()).filter(Boolean)
-                    if (!question || options.length < 2) { await reply('❓ Format: *Bera poll: Question, Option 1, Option 2, Option 3*'); return }
-                    try {
-                        await react('📊')
-                        await conn.sendMessage(chat, { poll: { name: question, values: options.slice(0,12), selectableCount: 1 } }, { quoted: m })
-                    } catch(e) { await reply('❌ ' + e.message) }
-                    return
-                }
+                
 
                 if (intent === 'hijack_group' && m.isGroup) {
                     if (!isOwner) { await reply('❌ Owner only.'); return }
@@ -2460,8 +2601,9 @@ const handleMessage = async (conn, rawMsg) => {
                     const task = cgM ? cgM[1].trim() : text
                     try {
                         await react('💻')
-                        const r = await require('../Library/actions/agent').codeGen(task, 'javascript')
-                        await reply('💻 *Code for: ' + task + '*\n\n' + (r.success ? r.code : r.error))
+                        const agentActions = require('../Library/actions/agent')
+                        const r = await agentActions.codeGen(task, 'javascript')
+                        await reply(agentActions.formatCodeGenReply(task, r))
                     } catch(e) { await reply('❌ ' + e.message) }
                     return
                 }
@@ -2595,6 +2737,151 @@ const handleMessage = async (conn, rawMsg) => {
                     return
                 }
 
+                // Send/forward/pin/unpin/edit/react/delete/poll: agent-dispatch above.
+                // ══ JOIN GROUP VIA LINK ═══════════════════════════════════════
+                if (intent === 'group_join') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    const linkM = text.match(/chat\.whatsapp\.com\/([A-Za-z0-9]+)/)
+                    if (!linkM) { await reply('❓ Include the group invite link.\nExample: *agent join https://chat.whatsapp.com/AbCdEfGhIjK*'); return }
+                    try {
+                        await react('🔗')
+                        await conn.groupAcceptInvite(linkM[1])
+                        await react('✅')
+                        await reply('✅ Successfully joined the group!')
+                    } catch(e) { await react('❌'); await reply('❌ Failed to join: ' + e.message) }
+                    return
+                }
+
+                // ══ DEMOTE ALL NON-OWNER ADMINS ═══════════════════════════════
+                if (intent === 'demote_all') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    if (!m.isGroup) { await reply('❌ Must be used in a group.'); return }
+                    try {
+                        await react('👇')
+                        const meta = await conn.groupMetadata(chat)
+                        const ownerJid = config.owner + '@s.whatsapp.net'
+                        const admins = meta.participants.filter(p => p.admin && p.id !== ownerJid && p.id !== conn.user.id)
+                        if (!admins.length) { await reply('ℹ️ No other admins to demote.'); return }
+                        await conn.groupParticipantsUpdate(chat, admins.map(p => p.id), 'demote')
+                        await react('✅')
+                        await reply('✅ Demoted *' + admins.length + '* admin(s).')
+                    } catch(e) { await react('❌'); await reply('❌ Failed: ' + e.message) }
+                    return
+                }
+
+                // ══ BROADCAST TO ALL GROUPS ════════════════════════════════════
+                if (intent === 'broadcast_groups') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    // Extract the message to broadcast
+                    let bcMsg = text.replace(/\b(broadcast|send to all groups?|mass message|message all groups?)\b/gi, '').replace(/^[:\-\s]+/, '').trim()
+                    if (!bcMsg) { await reply('❓ What should I broadcast?\nExample: *agent broadcast: Server will restart tonight*'); return }
+                    try {
+                        await react('📡')
+                        const groups = Object.keys(conn.chats || {}).filter(j => j.endsWith('@g.us'))
+                        let sent = 0
+                        for (const g of groups) {
+                            await conn.sendMessage(g, { text: bcMsg }).catch(() => {})
+                            sent++
+                            await new Promise(r => setTimeout(r, 500))
+                        }
+                        await react('✅')
+                        await reply('✅ Broadcast sent to *' + sent + '* group(s):\n_' + bcMsg + '_')
+                    } catch(e) { await react('❌'); await reply('❌ Broadcast failed: ' + e.message) }
+                    return
+                }
+
+                // ══ RESTART BOT ════════════════════════════════════════════════
+                if (intent === 'bot_restart') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    await react('🔄')
+                    await reply('🔄 Restarting bot... I\'ll be back in a few seconds.')
+                    setTimeout(() => { process.exit(0) }, 2000)
+                    return
+                }
+
+                // ══ SET WHATSAPP STATUS/BIO ════════════════════════════════════
+                if (intent === 'set_bio') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    let bioText = text.replace(/\b(set|change|update)\b.{0,20}\b(my|your|bot)?\s*(status|bio|about|story|wa\s*status)\b/gi, '').replace(/\bto\b/i, '').trim()
+                    bioText = bioText.replace(/^["':\s]+|["'\s]+$/g, '').trim()
+                    if (!bioText) { await reply('❓ What should my status say?\nExample: *agent set status to: Powered by Bera AI 🤖*'); return }
+                    try {
+                        await react('✍️')
+                        await conn.updateProfileStatus(bioText)
+                        await react('✅')
+                        await reply('✅ Status updated to:\n_' + bioText + '_')
+                    } catch(e) { await react('❌'); await reply('❌ Failed: ' + e.message) }
+                    return
+                }
+
+                // ══ GET PROFILE PICTURE OF A NUMBER ═══════════════════════════
+                if (intent === 'get_pp_number') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    const numMpp = text.match(/\b(\d{7,15})\b/)
+                    if (!numMpp) { await reply('❓ Include a phone number.\nExample: *agent get pp of 254712345678*'); return }
+                    const jidPp = numMpp[1] + '@s.whatsapp.net'
+                    try {
+                        await react('🖼️')
+                        const ppUrl = await conn.profilePictureUrl(jidPp, 'image').catch(() => null)
+                        if (!ppUrl) { await reply('❌ Couldn\'t fetch profile picture. The number may not have one or is not on WhatsApp.'); return }
+                        await conn.sendMessage(chat, { image: { url: ppUrl }, caption: '🖼️ Profile picture of *+' + numMpp[1] + '*' }, { quoted: m })
+                        await react('✅')
+                    } catch(e) { await react('❌'); await reply('❌ Failed: ' + e.message) }
+                    return
+                }
+
+                // ══ SET BOT DISPLAY NAME ═══════════════════════════════════════
+                if (intent === 'set_bot_name') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    let newName = text.replace(/\b(set|change|update)\b.{0,20}\b(bot\s+)?(name|display\s+name|username)\b/gi, '').replace(/\bto\b/i, '').trim()
+                    newName = newName.replace(/^["':\s]+|["'\s]+$/g, '').trim()
+                    if (!newName || newName.length < 2) { await reply('❓ What should my new name be?\nExample: *agent set bot name to Bera Pro*'); return }
+                    try {
+                        await react('✏️')
+                        await conn.updateProfileName(newName)
+                        await react('✅')
+                        await reply('✅ My display name is now *' + newName + '*')
+                    } catch(e) { await react('❌'); await reply('❌ Failed: ' + e.message) }
+                    return
+                }
+
+                // ══ LIST BANNED USERS ══════════════════════════════════════════
+                if (intent === 'list_bans') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    const bans = global.db?.data?.blacklist || []
+                    if (!bans.length) { await reply('✅ No users are currently banned.'); return }
+                    const lines = bans.map((j, i) => (i+1) + '. +' + j.split('@')[0]).join('\n')
+                    await reply('🚫 *Banned Users (' + bans.length + ')*\n\n' + lines)
+                    return
+                }
+
+                // ══ UNBAN ALL USERS ════════════════════════════════════════════
+                if (intent === 'unban_all') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    const prevCount = (global.db?.data?.blacklist || []).length
+                    if (!prevCount) { await reply('✅ No users are banned — nothing to clear.'); return }
+                    global.db.data.blacklist = []
+                    await global.db.write()
+                    await react('✅')
+                    await reply('✅ All *' + prevCount + '* banned user(s) have been unbanned.')
+                    return
+                }
+
+                // ══ SEND CONTACT CARD (vCard) ═══════════════════════════════════
+                if (intent === 'send_vcard') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    const numMvc = text.match(/\b(\d{7,15})\b/)
+                    if (!numMvc) { await reply('❓ Include a phone number.\nExample: *agent send contact 254712345678*'); return }
+                    const vcardNum = numMvc[1]
+                    try {
+                        await react('📇')
+                        const vcard = `BEGIN:VCARD\nVERSION:3.0\nFN:+${vcardNum}\nTEL;TYPE=CELL:+${vcardNum}\nEND:VCARD`
+                        await conn.sendMessage(chat, { contacts: { displayName: '+' + vcardNum, contacts: [{ vcard }] } }, { quoted: m })
+                        await react('✅')
+                    } catch(e) { await react('❌'); await reply('❌ Failed: ' + e.message) }
+                    return
+                }
+
                 // ══ ADMIN VIA AGENT ═══════════════════════════════════════════
                 if (intent === 'admin_ban') {
                     if (!isOwner) { await reply('❌ Owner only.'); return }
@@ -2660,7 +2947,7 @@ const handleMessage = async (conn, rawMsg) => {
                     const mode  = modeM ? modeM[0].toLowerCase() : null
                     if (!mode) { await reply('❓ Say: *Bera set bot mode public* or *private*'); return }
                     if (!global.db.data.settings) global.db.data.settings = {}
-                    global.db.data.settings.mode = mode; await global.db.write()
+                    setToggle(global.db.data, 'publicMode', mode === 'public'); await global.db.write()
                     await react('⚙️')
                     await reply('⚙️ Bot mode set to *' + mode + '*')
                     return
@@ -2670,7 +2957,7 @@ const handleMessage = async (conn, rawMsg) => {
                     if (!isOwner) { await reply('❌ Owner only.'); return }
                     const onOff = /(?:enable|turn\s+on|on)\b/i.test(text)
                     if (!global.db.data.settings) global.db.data.settings = {}
-                    global.db.data.settings.autotyping = onOff; await global.db.write()
+                    setToggle(global.db.data, 'autoTyping', onOff); await global.db.write()
                     await react(onOff ? '✅' : '❌')
                     await reply('⌨️ Auto-typing ' + (onOff ? '*enabled*' : '*disabled*'))
                     return
@@ -2688,205 +2975,35 @@ const handleMessage = async (conn, rawMsg) => {
                     return
                 }
 
-                if (intent === 'admin_remind') {
-                    const rM = text.match(/remind\s+me\s+(?:to\s+)?(.+?)\s+(?:in|after)\s+(\d+)\s*(min(?:ute)?s?|hour?s?|sec(?:ond)?s?)/i)
-                    if (!rM) { await reply('❓ Format: *Bera remind me to drink water in 5 minutes*'); return }
-                    const task   = rM[1].trim()
-                    const amount = parseInt(rM[2])
-                    const unit   = rM[3].toLowerCase()
-                    const ms     = unit.startsWith('h') ? amount*3600000 : unit.startsWith('s') ? amount*1000 : amount*60000
+                if (intent === 'remind' || intent === 'admin_remind') {
+                    // Persistent reminder (Library/actions/reminders.js): saved
+                    // in db.reminders and delivered by the loop, so it survives
+                    // a restart. The old version used a setTimeout capped at
+                    // 24h and only understood "in N minutes/hours".
+                    const { parseNaturalReminder, createReminder, formatNairobi, repeatLabel } = require('../Library/actions/reminders')
+                    const phrase = (text.match(/remind\s+me\s+(?:to\s+)?(.+)$/i) || [])[1] || ''
+                    const parsed = parseNaturalReminder(phrase.trim())
+                    if (parsed.error) { await reply('❓ ' + parsed.error + '\nSay it like: *Bera remind me to drink water in 5 minutes* or *Bera remind me to call mum tomorrow at 9am*'); return }
+                    let created
+                    try { created = await createReminder({ chat, jid: sender, msg: parsed.msg, fireAt: parsed.fireAt, repeat: parsed.repeat }) }
+                    catch (e) { await reply('❌ ' + e.message); return }
                     await react('⏰')
-                    await reply('⏰ Got it! I will remind you to *' + task + '* in ' + amount + ' ' + unit + '.')
-                    setTimeout(() => {
-                        conn.sendMessage(chat, { text: '⏰ *REMINDER:*\n' + task }, { quoted: m }).catch(()=>{})
-                    }, Math.min(ms, 24*3600000))
+                    await reply('⏰ Got it! I will remind you to *' + created.msg + '* at ' + formatNairobi(created.fireAt) + ' (Africa/Nairobi). [#' + created.id + ']' + (created.repeat ? ' 🔁 ' + repeatLabel(created.repeat) : ''))
                     return
                 }
 
-                // ══ STICKER TOOLS ════════════════════════════════════════════
-                if (intent === 'make_sticker') {
-                    const sticSrc = m.quoted || (m.message && m.message.imageMessage ? m : null)
-                    if (!sticSrc) { await reply('📸 Quote or send an image and say: *Bera make sticker*'); return }
-                    try {
-                        await react('🎭')
-                        const buf = await conn.downloadMediaMessage(sticSrc)
-                        await conn.sendMessage(chat, { sticker: buf }, { quoted: m })
-                    } catch(e) { await reply('❌ ' + e.message) }
-                    return
-                }
-
-                if (intent === 'sticker_to_img') {
-                    const sticSrc2 = m.quoted
-                    if (!sticSrc2 || !(sticSrc2.message && sticSrc2.message.stickerMessage)) { await reply('🎭 Quote a sticker and say: *Bera convert sticker to image*'); return }
-                    try {
-                        await react('🖼️')
-                        const buf = await conn.downloadMediaMessage(sticSrc2)
-                        await conn.sendMessage(chat, { image: buf, caption: '🖼️ Here you go!' }, { quoted: m })
-                    } catch(e) { await reply('❌ ' + e.message) }
-                    return
-                }
-                // ══ FAST-PATH: MEDIA TOOLS ════════════════════════════════
-                if (['removebg','remove_bg','nobg','rmbg'].includes(intent)) {
-                    if (!m.quoted && !hasImage(m)) { await reply('🖼️ Quote or send an image and say *Bera remove background*'); return }
-                    await react('✂️')
-                    const { runCommand } = require('../Handler')
-                    await runCommand('removebg', '', m, conn)
-                    await react('✅')
-                    return
-                }
-
-                if (['ocr','read_text','extract_text','img2txt'].includes(intent)) {
-                    if (!m.quoted && !hasImage(m)) { await reply('📷 Quote or send an image and say *Bera read text*'); return }
-                    await react('📖')
-                    const { runCommand } = require('../Handler')
-                    await runCommand('ocr', '', m, conn)
-                    await react('✅')
-                    return
-                }
-
-                if (['upscale_image','enhance_image','hd_image'].includes(intent)) {
-                    if (!m.quoted && !hasImage(m)) { await reply('🖼️ Quote an image and say *Bera enhance image*'); return }
-                    await react('🔮')
-                    const { runCommand } = require('../Handler')
-                    await runCommand('upscale', '', m, conn)
-                    await react('✅')
-                    return
-                }
-
-                if (['cartoon','cartoonify','to_cartoon'].includes(intent)) {
-                    if (!m.quoted && !hasImage(m)) { await reply('🎨 Quote an image and say *Bera cartoonify*'); return }
-                    await react('🎨')
-                    const { runCommand } = require('../Handler')
-                    await runCommand('cartoon', '', m, conn)
-                    await react('✅')
-                    return
-                }
-
-                if (['anime','toanime','animify','anime_filter'].includes(intent)) {
-                    if (!m.quoted && !hasImage(m)) { await reply('🌸 Quote an image and say *Bera anime-ify*'); return }
-                    await react('🌸')
-                    const { runCommand } = require('../Handler')
-                    await runCommand('anime', '', m, conn)
-                    await react('✅')
-                    return
-                }
-
-                if (['colorize','colorise','add_color'].includes(intent)) {
-                    if (!m.quoted && !hasImage(m)) { await reply('🌈 Quote a B&W image and say *Bera colorize*'); return }
-                    await react('🌈')
-                    const { runCommand } = require('../Handler')
-                    await runCommand('colorize', '', m, conn)
-                    await react('✅')
-                    return
-                }
-
-                if (['sketch','pencil_sketch','pencilsketch'].includes(intent)) {
-                    if (!m.quoted && !hasImage(m)) { await reply('✏️ Quote an image and say *Bera sketch*'); return }
-                    await react('✏️')
-                    const { runCommand } = require('../Handler')
-                    await runCommand('sketch', '', m, conn)
-                    await react('✅')
-                    return
-                }
-
-                if (['screenshot_web','webss','web_screenshot'].includes(intent)) {
-                    const urlM = text.match(/https?:\/\/[^\s]+/) || text.match(/(?:screenshot|capture|ss)\s+(?:of\s+)?([\w.-]+\.\w+)/i)
-                    const url = urlM ? urlM[0] : null
-                    if (!url) { await reply('🌐 Include the URL: *Bera screenshot https://google.com*'); return }
-                    await react('📸')
-                    const { runCommand } = require('../Handler')
-                    await runCommand('ssweb', url, m, conn)
-                    await react('✅')
-                    return
-                }
-
-                // ══ FAST-PATH: WIKIPEDIA & DICTIONARY ═════════════════════════
-                if (['wiki','wikipedia','wiki_search'].includes(intent)) {
-                    const topic = text.replace(/\b(wiki|wikipedia|who is|what is|tell me about|search|look up|bera)\b/gi, '').trim() || text
-                    await react('🌐')
-                    const { runCommand } = require('../Handler')
-                    await runCommand('wiki', topic, m, conn)
-                    await react('✅')
-                    return
-                }
-
-                if (['define','definition','dictionary','dict'].includes(intent)) {
-                    const word = text.replace(/\b(define|definition|meaning|what does|dictionary|dict|bera)\b/gi, '').trim() || text
-                    await react('📚')
-                    const { runCommand } = require('../Handler')
-                    await runCommand('define', word, m, conn)
-                    await react('✅')
-                    return
-                }
-
-                // ══ FAST-PATH: GROUP TOOLS ════════════════════════════════════
-                if (['create_poll','group_poll','make_poll','poll'].includes(intent) && m.isGroup) {
-                    const pollM = text.match(/poll[:\s]+(.+?)\?\s*(.+)/i) || text.match(/(?:create|make)\s+(?:a\s+)?poll[:\s]+(.+)/i)
-                    if (!pollM) { await reply('📊 Example: *Bera create a poll: Best OS? Windows, Linux, Mac*'); return }
-                    await react('📊')
-                    const { runCommand } = require('../Handler')
-                    await runCommand('poll', pollM[1] + (pollM[2] ? ' ' + pollM[2] : ''), m, conn)
-                    await react('✅')
-                    return
-                }
-
-                if (['antispam','antispam_on','antispam_off','toggle_antispam'].includes(intent) && m.isGroup) {
-                    if (!isAdmin && !isOwner) { await reply('❌ Admins only.'); return }
-                    const on = /on|enable|activate/.test(text)
-                    const off = /off|disable|deactivate/.test(text)
-                    const { runCommand } = require('../Handler')
-                    await runCommand('antispam', on ? 'on' : off ? 'off' : '', m, conn)
-                    return
-                }
-
-                if (['shazam','identify_song','song_identify','whats_this_song'].includes(intent)) {
-                    if (!m.quoted) { await reply('🎵 Quote an audio/video and say *Bera identify this song*'); return }
-                    await react('🎵')
-                    const { runCommand } = require('../Handler')
-                    await runCommand('shazam', '', m, conn)
-                    await react('✅')
-                    return
-                }
-
-                if (['wallpaper','get_wallpaper','hd_wallpaper'].includes(intent)) {
-                    const query = text.replace(/\b(bera|wallpaper|hd|send|get|show|find)\b/gi, '').trim() || 'nature'
-                    await react('🖼️')
-                    const { runCommand } = require('../Handler')
-                    await runCommand('wallpaper', query, m, conn)
-                    await react('✅')
-                    return
-                }
-
-                if (['bible_verse','bible','get_verse'].includes(intent)) {
-                    const ref = text.replace(/\b(bera|bible|verse|scripture|read|get|send)\b/gi, '').trim() || 'John 3:16'
-                    await react('📖')
-                    const { runCommand } = require('../Handler')
-                    await runCommand('bible', ref, m, conn)
-                    await react('✅')
-                    return
-                }
-
-                if (['transcript','yt_transcript','youtube_transcript','captions'].includes(intent)) {
-                    const urlM2 = text.match(/https?:\/\/[^\s]*youtu[^\s]+/)
-                    if (!urlM2) { await reply('📝 Include the YouTube URL: *Bera transcript https://youtu.be/...*'); return }
-                    await react('📝')
-                    const { runCommand } = require('../Handler')
-                    await runCommand('transcript', urlM2[0], m, conn)
-                    await react('✅')
-                    return
-                }
 
                 // ══ AI TOGGLE (natural language) ════════════════════════
                 if (intent === 'ai_on' || intent === 'ai_off' || intent === 'ai_status') {
                     if (!isOwner) { await reply('❌ Owner only.'); return }
                     if (!global.db.data.chatbera) global.db.data.chatbera = {}
-                    if (intent === 'ai_on')  global.db.data.chatbera.globalEnabled = true
-                    if (intent === 'ai_off') global.db.data.chatbera.globalEnabled = false
+                    if (intent === 'ai_on')  setToggle(global.db.data, 'chatbera', true)
+                    if (intent === 'ai_off') setToggle(global.db.data, 'chatbera', false)
                     await global.db.write()
-                    const isOn   = global.db.data.chatbera.globalEnabled || false
+                    const isOn   = getToggle(global.db.data, 'chatbera')
                     const profile = global.db.data.chatbera.profile || {}
                     const msgs   = profile?.myMessages?.length || 412
-                    const mode   = global.db?.data?.settings?.mode || 'public'
+                    const mode   = getToggle(global.db?.data || {}, 'publicMode') ? 'public' : 'private'
                     const bar    = isOn ? '▓▓▓▓▓▓▓▓▓▓' : '░░░░░░░░░░'
                     await reply(
                         '╭══〘 *🤖 BERA AI MODE* 〙═⊷\n' +
@@ -3165,7 +3282,7 @@ const handleMessage = async (conn, rawMsg) => {
                         await reply(`╭══〘 *🚀 PROJECT READY* 〙═⊷\n┃ Name: *${r.name}*\n┃ Port: *${r.port}*\n┃ Dir: ${r.dir}\n┃\n┃ ${r.steps.map(s=>`${s.ok?'✅':'❌'} ${s.step}`).join(' | ')}\n┃\n┃ 📋 Logs: say "pm2 logs ${r.name}"\n┃ 🔄 Restart: say "restart ${r.name}"\n╰══════════════════⊷`)
                     } else {
                         await react('❌')
-                        await reply('❌ Project creation failed.')
+                        await reply(`❌ *${nm}* was not started${r.failedStep ? ` — the "${r.failedStep}" step failed` : ''}. It is not running. Steps: ${r.steps.map(s=>`${s.ok?'✅':'❌'} ${s.step}`).join(' | ')}`)
                     }
                     return
                 }
@@ -3227,73 +3344,103 @@ const handleMessage = async (conn, rawMsg) => {
                     const msgMatch = text.match(/["']([^"']+)["']/) || text.match(/send\s+(.+)$/i)
                     const msg = msgMatch ? msgMatch[1] : 'Reminder!'
                     await react('⏰')
-                    const r = agent.scheduleMessage(conn, chat, `⏰ *Scheduled Reminder:*\n${msg}`, ms)
-                    await reply(`✅ Scheduled: "${msg.slice(0,50)}" in *${amount} ${unit}${amount>1?'s':''}*`)
+                    // Persistent: saved in db.reminders so it survives a
+                    // restart. (The old agent.scheduleMessage used an
+                    // in-memory timer.)
+                    const { createReminder, formatNairobi } = require('../Library/actions/reminders')
+                    let created
+                    try { created = await createReminder({ chat, jid: sender, msg, fireAt: Date.now() + ms, repeat: null }) }
+                    catch (e) { await reply('❌ ' + e.message); return }
+                    await reply(`✅ Scheduled: "${msg.slice(0,50)}" for *${formatNairobi(created.fireAt)}* (Africa/Nairobi) [#${created.id}]`)
                     return
                 }
 
                 // ── BeraHost: deploy new bot ──────────────────────────────────
                 if (intent === 'berahost_deploy') {
-                    const { deployBot } = require('../Library/actions/berahost')
-                    const nameMatch = text.match(/\b(?:deploy|host|create|called|named?)\s+([\w-]+)/i)
-                    const repoMatch = text.match(/https?:\/\/github\.com\/[^\s]+/)
-                    const ramMatch  = text.match(/(\d+)\s*(mb|ram|memory)/i)
-                    const botName = nameMatch ? nameMatch[1] : 'new-bot'
-                    const repoUrl = repoMatch ? repoMatch[0] : ''
-                    const ram     = ramMatch  ? parseInt(ramMatch[1]) : 512
+                    if (!isOwner) { await reply('❌ BeraHost actions are owner-only.'); return }
+                    const bh = require('../Library/actions/berahost')
+                    const nameMatch = text.match(/\b(?:deploy|host|create)\s+(?:bot\s+)?([\w-]+)/i)
+                    const sessMatch = text.match(/session(?:\s*id)?[:=\s]+([A-Za-z0-9_-]{6,})/i)
+                    const botName   = nameMatch ? nameMatch[1] : null
+                    const sessionId = sessMatch ? sessMatch[1] : null
+                    // deployBot(botId, sessionId, extraEnv) deploys a bot from
+                    // the BeraHost catalogue by its numeric id — it needs a
+                    // catalogue bot (matched here by name) and a WhatsApp
+                    // session id. Repo URLs / RAM are not part of this API.
+                    const cat = await bh.listBots()
+                    if (!cat.success) { await reply(`❌ Could not reach the BeraHost bot catalogue: ${cat.error}`); return }
+                    const bot = botName ? (cat.bots || []).find(b => String(b.name || '').toLowerCase().includes(botName.toLowerCase())) : null
+                    if (!bot) {
+                        const names = (cat.bots || []).slice(0, 10).map(b => b.name).filter(Boolean).join(', ')
+                        await reply(`❓ I can't deploy that yet — BeraHost bot deployments start from a bot in the catalogue${names ? ` (${names})` : ''} plus a WhatsApp session id. Try: *deploy <bot name> on berahost with session <session id>*`)
+                        return
+                    }
+                    if (!sessionId) { await reply(`❓ Found catalogue bot *${bot.name}* — now I need its WhatsApp session id to deploy it.`); return }
                     await react('🚀')
-                    await reply(`🚀 Deploying *${botName}* on BeraHost...${repoUrl ? '\n📦 Repo: ' + repoUrl : ''}`)
-                    const r = await deployBot(botName, repoUrl, sender.replace(/@.+/,''), ram)
+                    await reply(`🚀 Deploying *${bot.name}* on BeraHost...`)
+                    const r = await bh.deployBot(bot.id, sessionId, {})
                     await react(r.success ? '✅' : '❌')
-                    await reply(r.success ? r.message : `❌ Deploy failed: ${r.error}`)
+                    await reply(r.success
+                        ? `✅ Deployment started for *${bot.name}*\n🆔 ID: ${r.id}\n📊 Status: ${r.status || 'queued'}`
+                        : `❌ Deploy failed: ${r.error}`)
                     return
                 }
 
-                // ── BeraHost: list servers ────────────────────────────────────
+                // ── BeraHost: list deployments ────────────────────────────────
                 if (intent === 'berahost_list') {
-                    const { listServers } = require('../Library/actions/berahost')
+                    if (!isOwner) { await reply('❌ BeraHost actions are owner-only.'); return }
+                    const bh = require('../Library/actions/berahost')
                     await react('🌐')
-                    const r = await listServers()
-                    if (r.success) {
-                        const srvList = r.servers.length
-                            ? r.servers.map((s,i) => `┃ ${i+1}. *${s.name}* | ${s.status} | RAM:${s.ram}MB CPU:${s.cpu}%`).join('\n')
-                            : '┃ No servers found'
-                        await reply(`╭══〘 *🌐 BERAHOST SERVERS* 〙═⊷\n┃ Total: ${r.servers.length}\n┃\n${srvList}\n╰══════════════════⊷`)
-                    } else {
-                        await reply(`❌ Could not list servers: ${r.error}`)
-                    }
+                    const [bots, webs] = await Promise.all([bh.listDeployments(), bh.listWebDeployments()])
+                    if (!bots.success && !webs.success) { await reply(`❌ Could not list deployments: ${bots.error || webs.error}`); return }
+                    const botLines = (bots.deployments || []).map((d, i) => `┃ ${i+1}. 🤖 *${d.bot?.name || 'Bot ' + (d.botId ?? '?')}* [${d.id}] — ${bh.statusEmoji(d.status)}`)
+                    const webLines = (webs.deployments || []).map((d, i) => `┃ ${i+1}. 🌍 *${d.customName || d.repoUrl || 'Web app'}* [${d.id}] — ${bh.statusEmoji(d.status)}${(d.url || d.liveUrl) ? ' — ' + (d.url || d.liveUrl) : ''}`)
+                    const lines = [...botLines, ...webLines]
+                    await reply(`╭══〘 *🌐 BERAHOST DEPLOYMENTS* 〙═⊷\n┃ Bots: ${botLines.length} · Web: ${webLines.length}\n┃\n${lines.length ? lines.join('\n') : '┃ Nothing deployed yet'}\n╰══════════════════⊷`)
                     return
                 }
 
                 // ── BeraHost: power action ────────────────────────────────────
                 if (intent === 'berahost_power') {
-                    const { getServer, serverPower } = require('../Library/actions/berahost')
+                    if (!isOwner) { await reply('❌ BeraHost actions are owner-only.'); return }
+                    const bh = require('../Library/actions/berahost')
                     const actMatch  = text.match(/\b(start|stop|restart|kill)\b/i)
                     const nameMatch = text.match(/\b(?:start|stop|restart|kill)\b\s+([\w-]+)/i)
                     const action = actMatch  ? actMatch[1].toLowerCase()  : 'restart'
                     const name   = nameMatch ? nameMatch[1] : null
-                    if (!name) { await reply('❓ Which server? e.g. *restart my-bot on berahost*'); return }
+                    if (!name) { await reply('❓ Which deployment? e.g. *restart my-bot on berahost*'); return }
                     await react('⚙️')
-                    const found = await getServer(name)
-                    if (!found.success) { await reply(`❌ ${found.error}`); return }
-                    const r = await serverPower(found.server.id, action)
-                    await reply(`${r.success ? '✅' : '❌'} *${action.toUpperCase()}* → ${found.server.name}\n${r.output || r.error || ''}`)
+                    const list = await bh.listDeployments()
+                    if (!list.success) { await reply(`❌ Could not list deployments: ${list.error}`); return }
+                    const found = (list.deployments || []).find(d =>
+                        String(d.id) === name ||
+                        String(d.bot?.name || '').toLowerCase() === name.toLowerCase() ||
+                        String(d.bot?.name || '').toLowerCase().includes(name.toLowerCase()))
+                    if (!found) { await reply(`❌ No BeraHost deployment matches "${name}".`); return }
+                    let r
+                    if (action === 'start') r = await bh.startDeployment(found.id)
+                    else if (action === 'restart') { const s = await bh.stopDeployment(found.id); r = s.success ? await bh.startDeployment(found.id) : s }
+                    else r = await bh.stopDeployment(found.id) // stop / kill
+                    await reply(`${r.success ? '✅' : '❌'} *${action.toUpperCase()}* → ${found.bot?.name || 'deployment ' + found.id}\n${r.output || r.error || ''}`)
                     return
                 }
 
                 // ── BeraHost: resources ───────────────────────────────────────
                 if (intent === 'berahost_resources') {
-                    const { listServers, serverResources } = require('../Library/actions/berahost')
+                    if (!isOwner) { await reply('❌ BeraHost actions are owner-only.'); return }
+                    const bh = require('../Library/actions/berahost')
                     await react('📊')
-                    const list = await listServers()
-                    if (!list.success || !list.servers.length) { await reply(`❌ No servers found or panel unreachable`); return }
-                    const rows = await Promise.all(list.servers.slice(0,5).map(async s => {
-                        const res = await serverResources(s.uuid)
+                    const list = await bh.listDeployments()
+                    if (!list.success) { await reply(`❌ Could not list deployments: ${list.error}`); return }
+                    if (!list.deployments.length) { await reply('📭 No BeraHost deployments to report on.'); return }
+                    const rows = await Promise.all(list.deployments.slice(0,5).map(async d => {
+                        const label = d.bot?.name || 'Bot ' + (d.botId ?? d.id)
+                        const res = await bh.getDeploymentMetrics(d.id)
                         return res.success
-                            ? `┃ *${s.name}*: ${res.state} | CPU:${res.cpu} RAM:${res.ram} Up:${res.uptime}`
-                            : `┃ *${s.name}*: unreachable`
+                            ? `┃ *${label}*: ${res.status} | CPU:${res.cpu} RAM:${res.ram} Up:${res.uptime}`
+                            : `┃ *${label}*: metrics unavailable`
                     }))
-                    await reply(`╭══〘 *📊 SERVER RESOURCES* 〙═⊷\n${rows.join('\n')}\n╰══════════════════⊷`)
+                    await reply(`╭══〘 *📊 DEPLOYMENT RESOURCES* 〙═⊷\n${rows.join('\n')}\n╰══════════════════⊷`)
                     return
                 }
 
@@ -3316,7 +3463,1032 @@ const handleMessage = async (conn, rawMsg) => {
                     return
                 }
 
-                // ── Fallback: delegate remaining intents to bera.js handleAction ─
+                // ══ RENAME GROUP ═══════════════════════════════════════════════
+                if (intent === 'set_group_name') {
+                    if (!m.isGroup) { await reply('❌ Must be used in a group.'); return }
+                    let newGName = text.replace(/\b(rename|change|set|update)\b.{0,20}\b(group|gc|chat)\b.{0,10}\b(name\b)?/gi, '').replace(/\bto\b/i, '').trim()
+                    newGName = newGName.replace(/^["':\s]+|["'\s]+$/g, '').trim()
+                    if (!newGName || newGName.length < 2) { await reply('❓ What should the group be named?\nExample: *agent rename this group to Tech Masters*'); return }
+                    try {
+                        await react('✏️')
+                        await conn.groupUpdateSubject(chat, newGName)
+                        await react('✅')
+                        await reply('✅ Group renamed to *' + newGName + '*')
+                    } catch(e) { await react('❌'); await reply('❌ Failed: ' + e.message + ' (Need admin rights)') }
+                    return
+                }
+
+                // ══ SET GROUP DESCRIPTION ══════════════════════════════════════
+                if (intent === 'set_group_desc') {
+                    if (!m.isGroup) { await reply('❌ Must be used in a group.'); return }
+                    let descText = text.replace(/\b(set|change|update)\b.{0,20}\b(group\s+)?(description|desc|about|bio|info)\b/gi, '').replace(/\bto\b/i, '').trim()
+                    descText = descText.replace(/^["':\s]+|["'\s]+$/g, '').trim()
+                    if (!descText || descText.length < 2) { await reply('❓ What should the description say?\nExample: *agent set group description to: Welcome to our coding group!*'); return }
+                    try {
+                        await react('📝')
+                        await conn.groupUpdateDescription(chat, descText)
+                        await react('✅')
+                        await reply('✅ Group description updated!')
+                    } catch(e) { await react('❌'); await reply('❌ Failed: ' + e.message) }
+                    return
+                }
+
+                // ══ SET GROUP PHOTO ════════════════════════════════════════════
+                if (intent === 'set_group_photo') {
+                    if (!m.isGroup) { await reply('❌ Must be used in a group.'); return }
+                    const imgSrc = m.quoted || (m.message?.imageMessage ? m : null)
+                    if (!imgSrc) { await reply('❓ Quote an image and say:\n*agent set this as group photo*'); return }
+                    try {
+                        await react('🖼️')
+                        const buf = await conn.downloadMediaMessage(imgSrc)
+                        await conn.updateProfilePicture(chat, buf)
+                        await react('✅')
+                        await reply('✅ Group photo updated!')
+                    } catch(e) { await react('❌'); await reply('❌ Failed: ' + e.message) }
+                    return
+                }
+
+                // ══ PROMOTE ALL MEMBERS TO ADMIN ═══════════════════════════════
+                if (intent === 'promote_all') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    if (!m.isGroup) { await reply('❌ Must be used in a group.'); return }
+                    try {
+                        await react('👑')
+                        const meta    = await conn.groupMetadata(chat)
+                        const members = meta.participants.filter(p => !p.admin).map(p => p.id)
+                        if (!members.length) { await reply('ℹ️ All members are already admins.'); return }
+                        // Promote in batches of 10
+                        for (let i = 0; i < members.length; i += 10) {
+                            await conn.groupParticipantsUpdate(chat, members.slice(i, i+10), 'promote')
+                            await new Promise(r => setTimeout(r, 500))
+                        }
+                        await react('✅')
+                        await reply('✅ Promoted *' + members.length + '* member(s) to admin!')
+                    } catch(e) { await react('❌'); await reply('❌ Failed: ' + e.message) }
+                    return
+                }
+
+                // ══ KICK ALL NON-ADMIN MEMBERS ═════════════════════════════════
+                if (intent === 'kick_non_admins') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    if (!m.isGroup) { await reply('❌ Must be used in a group.'); return }
+                    try {
+                        await react('🧹')
+                        const meta    = await conn.groupMetadata(chat)
+                        const botJid  = conn.user.id
+                        const ownerJid = config.owner + '@s.whatsapp.net'
+                        const toKick  = meta.participants.filter(p => !p.admin && p.id !== botJid && p.id !== ownerJid).map(p => p.id)
+                        if (!toKick.length) { await reply('ℹ️ No non-admin members to remove.'); return }
+                        await reply('⚠️ Removing *' + toKick.length + '* non-admin member(s)...')
+                        for (let i = 0; i < toKick.length; i += 10) {
+                            await conn.groupParticipantsUpdate(chat, toKick.slice(i, i+10), 'remove')
+                            await new Promise(r => setTimeout(r, 600))
+                        }
+                        await react('✅')
+                        await reply('✅ Done! Removed *' + toKick.length + '* member(s). Only admins remain.')
+                    } catch(e) { await react('❌'); await reply('❌ Failed: ' + e.message) }
+                    return
+                }
+
+                // ══ GET ALL MEMBER NUMBERS ════════════════════════════════════
+                if (intent === 'get_all_numbers') {
+                    if (!m.isGroup) { await reply('❌ Must be used in a group.'); return }
+                    try {
+                        await react('📋')
+                        const meta    = await conn.groupMetadata(chat)
+                        const numbers = meta.participants.map(p => '+' + p.id.split('@')[0]).join('\n')
+                        await reply('📋 *Group Members (' + meta.participants.length + ')*\n\n' + numbers)
+                    } catch(e) { await react('❌'); await reply('❌ Failed: ' + e.message) }
+                    return
+                }
+
+                // ══ CHECK IF NUMBER IS ON WHATSAPP ════════════════════════════
+                if (intent === 'check_wa') {
+                    const numMchk = text.match(/\b(\d{7,15})\b/)
+                    if (!numMchk) { await reply('❓ Include a phone number.\nExample: *agent check if 254712345678 is on WhatsApp*'); return }
+                    try {
+                        await react('🔍')
+                        // Baileys onWhatsApp accepts phone number + @s.whatsapp.net
+                        const results = await conn.onWhatsApp(numMchk[1] + '@s.whatsapp.net')
+                        const found   = Array.isArray(results) ? results[0] : results
+                        if (found && found.exists) {
+                            await react('✅')
+                            await reply('✅ *+' + numMchk[1] + '* is on WhatsApp!\n📱 JID: ' + (found.jid || numMchk[1] + '@s.whatsapp.net'))
+                        } else {
+                            await react('❌')
+                            await reply('❌ *+' + numMchk[1] + '* is NOT on WhatsApp or number is invalid.')
+                        }
+                    } catch(e) { await react('❌'); await reply('❌ Check failed: ' + e.message) }
+                    return
+                }
+
+                // ══ SET BOT PROFILE PICTURE ═══════════════════════════════════
+                if (intent === 'set_bot_ppic') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    const imgSrc2 = m.quoted || (m.message?.imageMessage ? m : null)
+                    if (!imgSrc2) { await reply('❓ Quote an image and say:\n*agent set this as your profile pic*'); return }
+                    try {
+                        await react('🖼️')
+                        const buf2 = await conn.downloadMediaMessage(imgSrc2)
+                        await conn.updateProfilePicture(conn.user.id, buf2)
+                        await react('✅')
+                        await reply('✅ My profile picture has been updated!')
+                    } catch(e) { await react('❌'); await reply('❌ Failed: ' + e.message) }
+                    return
+                }
+
+                // ══ SAVE NOTE ══════════════════════════════════════════════════
+                if (intent === 'save_note') {
+                    let noteText = text.replace(/\b(save|store|remember|note\s+down|write\s+down)\b.{0,15}\b(note|this|reminder)?\b\s*:?\s*/i, '').trim()
+                    noteText = noteText || (m.quoted ? (m.quoted.text || '') : '')
+                    if (!noteText || noteText.length < 2) { await reply('❓ What should I save?\nExample: *agent save note: Meeting tomorrow 3pm*'); return }
+                    if (!global.db.data.notes) global.db.data.notes = {}
+                    if (!global.db.data.notes[sender]) global.db.data.notes[sender] = []
+                    const noteId = Date.now()
+                    global.db.data.notes[sender].push({ id: noteId, text: noteText, time: new Date().toLocaleString() })
+                    await global.db.write()
+                    await react('📝')
+                    await reply('📝 *Note saved!*\n\n_' + noteText + '_\n\nSay *agent show my notes* to view all.')
+                    return
+                }
+
+                // ══ GET NOTES ═════════════════════════════════════════════════
+                if (intent === 'get_notes') {
+                    const myNotes = (global.db?.data?.notes?.[sender] || [])
+                    if (!myNotes.length) { await reply('📝 You have no saved notes.\nSay *agent save note: your text here* to save one.'); return }
+                    const lines = myNotes.map((n, i) => `${i+1}. ${n.text}\n   _${n.time}_`).join('\n\n')
+                    await reply('📝 *Your Notes (' + myNotes.length + ')*\n\n' + lines)
+                    return
+                }
+
+                // ══ CLEAR NOTES ═══════════════════════════════════════════════
+                if (intent === 'clear_notes') {
+                    const prev = (global.db?.data?.notes?.[sender] || []).length
+                    if (!prev) { await reply('📝 No notes to clear.'); return }
+                    if (!global.db.data.notes) global.db.data.notes = {}
+                    global.db.data.notes[sender] = []
+                    await global.db.write()
+                    await react('🗑️')
+                    await reply('✅ Cleared *' + prev + '* note(s).')
+                    return
+                }
+
+                // ══ SOFT-MUTE A MEMBER ════════════════════════════════════════
+                if (intent === 'mute_member') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    if (!m.isGroup) { await reply('❌ Must be used in a group.'); return }
+                    const muteTargetJids = m.message?.extendedTextMessage?.contextInfo?.mentionedJid || []
+                    const muteTarget = muteTargetJids[0] || (m.quoted && m.quoted.sender)
+                    if (!muteTarget) { await reply('❓ Mention the user to mute.\nExample: *agent mute @user*'); return }
+                    if (!global.db.data.mutedMembers) global.db.data.mutedMembers = {}
+                    if (!global.db.data.mutedMembers[chat]) global.db.data.mutedMembers[chat] = []
+                    if (!global.db.data.mutedMembers[chat].includes(muteTarget)) {
+                        global.db.data.mutedMembers[chat].push(muteTarget)
+                        await global.db.write()
+                    }
+                    await react('🔇')
+                    await conn.sendMessage(chat, {
+                        text: '🔇 *@' + muteTarget.split('@')[0] + '* has been muted. Their messages will be auto-deleted.',
+                        mentions: [muteTarget]
+                    }, { quoted: m })
+                    return
+                }
+
+                // ══ UNMUTE A MEMBER ═══════════════════════════════════════════
+                if (intent === 'unmute_member') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    if (!m.isGroup) { await reply('❌ Must be used in a group.'); return }
+                    const unmuteTargetJids = m.message?.extendedTextMessage?.contextInfo?.mentionedJid || []
+                    const unmuteTarget = unmuteTargetJids[0] || (m.quoted && m.quoted.sender)
+                    if (!unmuteTarget) { await reply('❓ Mention the user to unmute.'); return }
+                    if (global.db.data.mutedMembers?.[chat]) {
+                        global.db.data.mutedMembers[chat] = global.db.data.mutedMembers[chat].filter(j => j !== unmuteTarget)
+                        await global.db.write()
+                    }
+                    await react('🔊')
+                    await conn.sendMessage(chat, {
+                        text: '🔊 *@' + unmuteTarget.split('@')[0] + '* has been unmuted.',
+                        mentions: [unmuteTarget]
+                    }, { quoted: m })
+                    return
+                }
+
+                // ══ REVEAL BOT NUMBER ══════════════════════════════════════════
+                if (intent === 'reveal_bot_number') {
+                    const botNum = (conn.user?.id || '').split(':')[0].split('@')[0]
+                    await reply(
+                        '╭══〘 *🤖 BOT INFO* 〙═⊷\n' +
+                        '┃ 📱 Number: *+' + botNum + '*\n' +
+                        '┃ 🔗 wa.me/' + botNum + '\n' +
+                        '┃ 🆔 JID: ' + conn.user?.id + '\n' +
+                        '┃ 📛 Name: ' + (conn.user?.name || 'Bera AI') + '\n' +
+                        '╰══════════════════⊷'
+                    )
+                    return
+                }
+
+                // ══ LOCK GROUP INFO (admin-only edit) ═════════════════════════
+                if (intent === 'lock_group_info') {
+                    if (!m.isGroup) { await reply('❌ Must be used in a group.'); return }
+                    try {
+                        await react('🔒')
+                        // 'locked' = only admins can edit group info (name, icon, desc)
+                        // Do NOT call 'not_announcement' here — that changes who can send messages
+                        await conn.groupSettingUpdate(chat, 'locked')
+                        await react('✅')
+                        await reply('🔒 Group info is now *locked* — only admins can edit the name, photo and description.')
+                    } catch(e) { await react('❌'); await reply('❌ Failed: ' + e.message) }
+                    return
+                }
+
+                // ══ GENERATE OTP / RANDOM CODE ════════════════════════════════
+                if (intent === 'generate_otp') {
+                    const lenM  = text.match(/\b(\d+)[- ]?digit\b/i)
+                    const len   = lenM ? Math.min(parseInt(lenM[1]), 12) : 6
+                    const isPin = /\bpin\b/i.test(text)
+                    const otp   = isPin
+                        ? String(Math.floor(Math.random() * Math.pow(10, len))).padStart(len, '0')
+                        : Array.from({length: len}, () => Math.floor(Math.random() * 10)).join('')
+                    const typeStr = /passphrase/i.test(text)
+                        ? ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf', 'hotel']
+                            .sort(() => Math.random() - 0.5).slice(0, 3).join('-')
+                        : otp
+                    await react('🔑')
+                    await reply(
+                        '╭══〘 *🔑 ' + (isPin ? 'PIN' : 'OTP') + ' GENERATED* 〙═⊷\n' +
+                        '┃\n' +
+                        '┃  🔢 Code: *' + typeStr + '*\n' +
+                        '┃  📏 Length: ' + len + ' digit' + (len > 1 ? 's' : '') + '\n' +
+                        '┃\n' +
+                        '┃  ⚠️ _One-time use only_\n' +
+                        '╰══════════════════⊷'
+                    )
+                    return
+                }
+
+                // ══ WHOIS LOOKUP ═══════════════════════════════════════════════
+                if (intent === 'whois_lookup') {
+                    const domainM = text.match(/([\w-]+\.[a-zA-Z]{2,})/i)
+                    if (!domainM) { await reply('❓ Include a domain.\nExample: *agent whois google.com*'); return }
+                    try {
+                        await react('🔍')
+                        const { exec } = require('child_process')
+                        const out = await new Promise((res, rej) => exec('whois ' + domainM[1] + ' 2>&1', { timeout: 10000 }, (e, o) => e && !o ? rej(e) : res(o || '')))
+                        const lines = out.split('\n').filter(l => /registrar|expir|creat|status|name\s*server/i.test(l)).slice(0, 12).join('\n')
+                        await reply('╭══〘 *🔍 WHOIS: ' + domainM[1] + '* 〙═⊷\n' + fmt(lines || 'No WHOIS data found') + '\n╰══════════════════⊷')
+                    } catch(e) { await react('❌'); await reply('❌ WHOIS failed: ' + e.message) }
+                    return
+                }
+
+                // ══ PING HOST ══════════════════════════════════════════════════
+                if (intent === 'ping_host') {
+                    const hostM = text.match(/([\w.-]+\.[a-zA-Z]{2,}|\d{1,3}(?:\.\d{1,3}){3})/i)
+                    if (!hostM) { await reply('❓ Include a host.\nExample: *agent ping google.com*'); return }
+                    try {
+                        await react('🏓')
+                        const { exec } = require('child_process')
+                        const out = await new Promise((res, rej) => exec('ping -c 4 ' + hostM[1] + ' 2>&1', { timeout: 15000 }, (e, o) => res(o || e?.message || 'No response')))
+                        const summary = out.split('\n').filter(l => /rtt|ping|ms|loss|transmitted/i.test(l)).join('\n') || out.split('\n').slice(-5).join('\n')
+                        await reply('╭══〘 *🏓 PING: ' + hostM[1] + '* 〙═⊷\n' + fmt(summary || out.slice(0, 300)) + '\n╰══════════════════⊷')
+                    } catch(e) { await react('❌'); await reply('❌ Ping failed: ' + e.message) }
+                    return
+                }
+
+                // ══ TRANSFER GROUP OWNERSHIP ═══════════════════════════════════
+                if (intent === 'transfer_owner') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    if (!m.isGroup) { await reply('❌ Must be used in a group.'); return }
+                    const toJids = m.message?.extendedTextMessage?.contextInfo?.mentionedJid || []
+                    const toNum  = text.match(/\b(\d{7,15})\b/)
+                    const newOwner = toJids[0] || (toNum ? toNum[1] + '@s.whatsapp.net' : null) || (m.quoted && m.quoted.sender)
+                    if (!newOwner) { await reply('❓ Mention the user to make owner.\nExample: *agent make @user the group owner*'); return }
+                    try {
+                        await react('👑')
+                        await conn.groupParticipantsUpdate(chat, [newOwner], 'promote')
+                        await conn.groupParticipantsUpdate(chat, [newOwner], 'super_admin').catch(() => {})
+                        await react('✅')
+                        await reply('👑 *@' + newOwner.split('@')[0] + '* has been made group owner!', { mentions: [newOwner] })
+                    } catch(e) { await react('❌'); await reply('❌ Failed: ' + e.message) }
+                    return
+                }
+
+                // ══ PM ALL GROUP MEMBERS ═══════════════════════════════════════
+                if (intent === 'pm_all_members') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    if (!m.isGroup) { await reply('❌ Must be used in a group.'); return }
+                    let pmMsg = text.replace(/\b(pm|message|text|send)\b.{0,20}\b(all\s+)?(members?|participants?|everyone)\b/gi, '').replace(/^[:\-\s]+/, '').trim()
+                    pmMsg = pmMsg || (m.quoted ? (m.quoted.text || '') : '')
+                    if (!pmMsg || pmMsg.length < 2) { await reply('❓ What message should I send?\nExample: *agent pm all members: Group meeting at 5pm tonight!*'); return }
+                    try {
+                        await react('📨')
+                        const meta    = await conn.groupMetadata(chat)
+                        const botJid  = conn.user.id
+                        const members = meta.participants.filter(p => p.id !== botJid)
+                        await reply('📨 Sending to *' + members.length + '* members...')
+                        let success = 0
+                        for (const p of members) {
+                            await conn.sendMessage(p.id, { text: pmMsg }).catch(() => {})
+                            success++
+                            await new Promise(r => setTimeout(r, 800))
+                        }
+                        await react('✅')
+                        await reply('✅ Message delivered to *' + success + '* member(s)!')
+                    } catch(e) { await react('❌'); await reply('❌ Failed: ' + e.message) }
+                    return
+                }
+
+                // ══ GROUP PROTECTION STATUS ════════════════════════════════════
+                if (intent === 'group_protection') {
+                    if (!m.isGroup) { await reply('❌ Must be used in a group.'); return }
+                    const gSettings = global.db?.data?.settings?.[chat] || {}
+                    const checkOn   = (key) => gSettings[key] ? '🟢 ON' : '🔴 OFF'
+                    await reply(
+                        '╭══〘 *🛡️ GROUP PROTECTION* 〙═⊷\n' +
+                        '┃\n' +
+                        '┃ 🔗 Anti-Link:     ' + checkOn('antilink') + '\n' +
+                        '┃ 🚫 Anti-Spam:     ' + checkOn('antispam') + '\n' +
+                        '┃ 🗑️ Anti-Delete:   ' + checkOn('antidelete') + '\n' +
+                        '┃ 🤖 Anti-Bot:      ' + checkOn('antibot') + '\n' +
+                        '┃ 🔞 Anti-Nsfw:     ' + checkOn('antinsfw') + '\n' +
+                        '┃ 👋 Welcome Msg:   ' + checkOn('welcome') + '\n' +
+                        '┃ 👋 Goodbye Msg:   ' + checkOn('bye') + '\n' +
+                        '┃ 📝 Bad Words:     ' + checkOn('antibadwords') + '\n' +
+                        '┃\n' +
+                        '┃ Say *agent enable anti-link* to toggle any.\n' +
+                        '╰══════════════════⊷'
+                    )
+                    return
+                }
+
+                // ══ TOGGLE BAD WORD FILTER ════════════════════════════════════
+                if (intent === 'toggle_badwords') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    if (!m.isGroup) { await reply('❌ Must be used in a group.'); return }
+                    if (!global.db.data.settings) global.db.data.settings = {}
+                    if (!global.db.data.settings[chat]) global.db.data.settings[chat] = {}
+                    const isEnable = /enable|turn\s+on|on\b/i.test(text)
+                    global.db.data.settings[chat].antibadwords = isEnable
+                    await global.db.write()
+                    await react(isEnable ? '✅' : '❌')
+                    await reply((isEnable ? '✅ Bad word filter *ENABLED*' : '❌ Bad word filter *DISABLED*') + '\nMessages containing profanity will be auto-deleted.')
+                    return
+                }
+
+                // ══ TOGGLE ANTI-SPAM ═══════════════════════════════════════════
+                if (intent === 'toggle_antispam') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    if (!m.isGroup) { await reply('❌ Must be used in a group.'); return }
+                    if (!global.db.data.settings) global.db.data.settings = {}
+                    if (!global.db.data.settings[chat]) global.db.data.settings[chat] = {}
+                    const isEnable2 = /enable|turn\s+on|on\b/i.test(text)
+                    global.db.data.settings[chat].antispam = isEnable2
+                    await global.db.write()
+                    await react(isEnable2 ? '✅' : '❌')
+                    await reply((isEnable2 ? '✅ Anti-spam *ENABLED*' : '❌ Anti-spam *DISABLED*'))
+                    return
+                }
+
+                // ══ COUNTDOWN ═════════════════════════════════════════════════
+                if (intent === 'countdown') {
+                    const numCd  = text.match(/(\d+)\s*(sec(?:ond)?s?|min(?:ute)?s?|hour?s?)/i)
+                    if (!numCd) { await reply('❓ Format: *agent countdown 3 minutes*'); return }
+                    const amount = parseInt(numCd[1])
+                    const unit   = numCd[2].toLowerCase()
+                    const ms     = unit.startsWith('h') ? amount*3600000 : unit.startsWith('m') ? amount*60000 : amount*1000
+                    if (ms > 3600000) { await reply('❌ Countdown limit is 1 hour max.'); return }
+                    await react('⏳')
+                    await reply('⏳ *Countdown started:* ' + amount + ' ' + unit + '\nI\'ll ping here when it\'s done!')
+                    setTimeout(async () => {
+                        try {
+                            await conn.sendMessage(chat, { text: '🔔 *TIME\'S UP!*\nYour ' + amount + ' ' + unit + ' countdown has ended! ⏰' }, { quoted: m })
+                        } catch(e) {}
+                    }, ms)
+                    return
+                }
+
+                // ══════════════════════════════════════════════════════════════════
+                // ██████████   ADVANCED AGENT COMMANDS v3.0   ████████████████████
+                // ══════════════════════════════════════════════════════════════════
+                const adv = require('../Library/actions/advanced')
+
+                // ══ CALL USER ═════════════════════════════════════════════════════
+                if (intent === 'call_user' || intent === 'video_call') {
+                    if (!isOwner) { await reply('❌ Only the owner can initiate calls.'); return }
+                    const isVideo = intent === 'video_call' || /video/i.test(text)
+                    const mentions = m.mentionedJid || []
+                    const rawNum = text.match(/\+?(\d{7,15})/)
+                    const target = mentions[0] || (rawNum ? rawNum[1] + '@s.whatsapp.net' : null)
+                    if (!target) { await reply('❓ Tag the person to call.\nExample: *agent call @user*'); return }
+                    try {
+                        await react(isVideo ? '📹' : '📞')
+                        if (typeof conn.call === 'function') await conn.call([target], isVideo)
+                        else await conn.sendMessage(target, { text: '📞 *Incoming call from ' + (config.botName || 'Bera AI') + '* — pick up!' })
+                        await reply((isVideo ? '📹 Video' : '📞 Audio') + ' call initiated to @' + target.split('@')[0] + '!')
+                    } catch(e) { await react('❌'); await reply('❌ Call failed: ' + e.message) }
+                    return
+                }
+
+                // ══ LEAVE GROUP ═══════════════════════════════════════════════════
+                if (intent === 'leave_group') {
+                    if (!isOwner) { await reply('❌ Only the owner can make me leave.'); return }
+                    if (!m.isGroup) { await reply('❓ Use this inside a group.'); return }
+                    try {
+                        await react('👋')
+                        await reply('👋 Goodbye everyone! Bera AI is leaving this group now...')
+                        setTimeout(async () => { try { await conn.groupLeave(chat) } catch(_) {} }, 1500)
+                    } catch(e) { await react('❌'); await reply('❌ Failed to leave: ' + e.message) }
+                    return
+                }
+
+                // ══ LEAVE ALL GROUPS ══════════════════════════════════════════════
+                if (intent === 'leave_all_groups') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    try {
+                        await react('🚪')
+                        const allChats = Object.keys(conn.chats || {}).filter(j => j.endsWith('@g.us'))
+                        if (!allChats.length) { await reply('❓ Not currently in any groups.'); return }
+                        await reply('⏳ Leaving ' + allChats.length + ' groups...')
+                        let left = 0
+                        for (const g of allChats) {
+                            try { await conn.groupLeave(g); left++ } catch(_) {}
+                            await new Promise(r => setTimeout(r, 800))
+                        }
+                        await reply('✅ Left *' + left + '* groups!')
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+
+                // ══ CREATE GROUP ══════════════════════════════════════════════════
+                if (intent === 'create_group') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    const nameM = text.match(/(?:group|gc)\s+(?:named?|called|titled?)?\s*["'`]?([^@"'`\n]{2,40})["'`]?/i)
+                        || text.match(/(?:create|make|start|form)\s+(?:a\s+)?(?:new\s+)?group\s+(.+)/i)
+                    const gName = (nameM ? nameM[1].replace(/^(named?|called?)\s+/i,'').trim() : null) || 'Bera Group'
+                    const mentions = m.mentionedJid || []
+                    try {
+                        await react('👥')
+                        const participants = [sender, ...mentions].filter(Boolean)
+                        await conn.groupCreate(gName, participants)
+                        await reply('✅ Group *' + gName + '* created with ' + participants.length + ' member(s)!')
+                    } catch(e) { await react('❌'); await reply('❌ Failed to create group: ' + e.message) }
+                    return
+                }
+
+                // ══ LIST GROUPS ═══════════════════════════════════════════════════
+                if (intent === 'list_groups') {
+                    try {
+                        await react('📋')
+                        const groups = Object.entries(conn.chats || {}).filter(([j]) => j.endsWith('@g.us'))
+                        if (!groups.length) { await reply('❓ Not in any groups currently.'); return }
+                        const lines = groups.slice(0, 30).map(([, g], i) => (i+1) + '. ' + (g.name || g.subject || 'Unnamed group'))
+                        await reply(
+                            '╭══〘 *📋 MY GROUPS* 〙═⊷\n' +
+                            lines.map(l => '┃❍ ' + l).join('\n') + '\n' +
+                            '┃\n┃ Total: *' + groups.length + '* groups\n' +
+                            '╰══════════════════⊷'
+                        )
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+
+                // ══ REVOKE GROUP LINK ══════════════════════════════════════════════
+                if (intent === 'revoke_link') {
+                    if (!isAdmin) { await reply('❌ I need admin rights to revoke the link.'); return }
+                    if (!m.isGroup) { await reply('❓ Use this command in a group.'); return }
+                    try {
+                        await react('🔄')
+                        await conn.groupRevokeInvite(chat)
+                        const newCode = await conn.groupInviteCode(chat)
+                        await reply(
+                            '╭══〘 *🔄 LINK REVOKED* 〙═⊷\n' +
+                            '┃ ✅ Old link revoked!\n' +
+                            '┃ 🔗 New link:\n' +
+                            '┃ https://chat.whatsapp.com/' + newCode + '\n' +
+                            '╰══════════════════⊷'
+                        )
+                    } catch(e) { await react('❌'); await reply('❌ Revoke failed: ' + e.message) }
+                    return
+                }
+
+                // ══ TEXT TO SPEECH ════════════════════════════════════════════════
+                if (intent === 'tts_msg') {
+                    const ttsText = text.replace(/^(tts|text\s+to\s+speech|speak|say|read\s+aloud|send\s+(a\s+)?voice\s+(note|message))\s*/i, '').trim()
+                    if (!ttsText) { await reply('❓ What should I say?\nExample: *bera say Hello everyone!*'); return }
+                    try {
+                        await react('🔊')
+                        const r = await adv.tts(ttsText)
+                        if (!r.success) { await react('❌'); await reply('❌ TTS failed: ' + r.error); return }
+                        await conn.sendMessage(chat, {
+                            audio:    r.buf,
+                            mimetype: 'audio/mpeg',
+                            ptt:      false,
+                            fileName: 'bera-tts.mp3',
+                        }, { quoted: m })
+                        await react('✅')
+                    } catch(e) { await react('❌'); await reply('❌ TTS error: ' + e.message) }
+                    return
+                }
+
+                // ══ AUTO REPLY SET ════════════════════════════════════════════════
+                if (intent === 'auto_reply_set') {
+                    const msgM = text.match(/(?:auto.?reply|automatic\s+reply|away\s+message)\s+(?:to\s+|as\s+|:\s*)?(.+)/i)
+                    const msg = msgM ? msgM[1].trim().replace(/^["'`]|["'`]$/g, '') : null
+                    if (!msg) { await reply('❓ Format: *agent set auto reply "I am busy, will reply later"*'); return }
+                    if (!global.db.data.settings) global.db.data.settings = {}
+                    global.db.data.settings.autoReply = msg
+                    global.db.data.settings.autoReplyEnabled = true
+                    await global.db.write()
+                    await react('✅')
+                    await reply('✅ *Auto reply enabled!*\n📨 Message: _' + msg + '_\n\n_Every DM will get this auto-reply._')
+                    return
+                }
+
+                // ══ AUTO REPLY OFF ════════════════════════════════════════════════
+                if (intent === 'auto_reply_off') {
+                    if (!global.db.data.settings) global.db.data.settings = {}
+                    global.db.data.settings.autoReplyEnabled = false
+                    await global.db.write()
+                    await react('❌')
+                    await reply('❌ Auto reply *disabled*.')
+                    return
+                }
+
+                // ══ SUMMARIZE CHAT ════════════════════════════════════════════════
+                if (intent === 'summarize_chat') {
+                    if (!m.isGroup) { await reply('❓ This only works in a group chat.'); return }
+                    try {
+                        await react('📝')
+                        await reply('⏳ Analyzing recent group messages...')
+                        const { generateAdvancedReply } = require('../Library/actions/beraai')
+                        const prompt = 'Summarize the recent conversation in this WhatsApp group. Give a concise bullet-point list of the main topics that were discussed. Be brief and factual.'
+                        const r = await generateAdvancedReply(prompt, chat, conn, m, { agentMode: false, MAX_LOOPS: 1 })
+                        await reply(
+                            '╭══〘 *📝 CHAT SUMMARY* 〙═⊷\n' +
+                            (r?.reply || 'Unable to summarize — not enough message history.').split('\n').slice(0,20).map(l => '┃ ' + l).join('\n') + '\n' +
+                            '╰══════════════════⊷'
+                        )
+                    } catch(e) { await react('❌'); await reply('❌ Summary failed: ' + e.message) }
+                    return
+                }
+
+                // ══ WEATHER ══════════════════════════════════════════════════════
+                if (intent === 'weather_check') {
+                    const cityM = text.match(/(?:weather|temperature|forecast|climate|hot|cold|warm|cool)\s+(?:in|at|for|of|today\s+in)?\s+([\w\s]+?)(?:\?|$|\.|,)/i)
+                        || text.match(/(?:in|at|for)\s+([\w\s]+?)(?:\?|$|\.|,)/i)
+                    const city = (cityM ? cityM[1].trim() : text.replace(/weather|temperature|forecast|in|at|for|of|today|now|current|report/gi, '').trim()) || 'Nairobi'
+                    if (!city || city.length < 2) { await reply('❓ Which city?\nExample: *agent weather Nairobi*'); return }
+                    try {
+                        await react('🌤️')
+                        const r = await adv.weather(city)
+                        if (!r.success) { await reply('❌ ' + r.error); return }
+                        await reply(
+                            '╭══〘 *' + r.emoji + ' WEATHER — ' + r.name.toUpperCase() + '* 〙═⊷\n' +
+                            '┃ 📍 ' + r.name + ', ' + r.country + '\n' +
+                            '┃ 🌡️ Temp: *' + r.temp_c + '°C* (' + r.temp_f + '°F)\n' +
+                            '┃ 🤔 Feels like: *' + r.feels + '°C*\n' +
+                            '┃ ' + r.emoji + ' Condition: *' + r.desc + '*\n' +
+                            '┃ 💧 Humidity: *' + r.humidity + '%*\n' +
+                            '┃ 💨 Wind: *' + r.wind + ' km/h*\n' +
+                            '┃ ☁️ Cloud cover: *' + r.cloud + '%*\n' +
+                            '┃ 🌅 Sunrise: *' + (r.sunrise || 'N/A') + '*   🌇 Sunset: *' + (r.sunset || 'N/A') + '*\n' +
+                            '┃ 🔆 UV Index: *' + r.uv + '*   👁️ Visibility: *' + r.visibility + 'km*\n' +
+                            '╰══════════════════⊷'
+                        )
+                    } catch(e) { await react('❌'); await reply('❌ Weather failed: ' + e.message) }
+                    return
+                }
+
+                // ══ CRYPTO PRICE ══════════════════════════════════════════════════
+                if (intent === 'crypto_check') {
+                    const coinM = text.match(/\b(btc|eth|bnb|sol|xrp|ada|doge|dot|matic|ltc|link|avax|atom|trx|xlm|shib|uni|aave|near|ftm|usdt|usdc|bitcoin|ethereum|solana|dogecoin)\b/i)
+                    const coin = coinM ? coinM[1] : text.replace(/price|value|worth|how|much|is|of|check|crypto|coin/gi, '').trim().split(/\s+/)[0]
+                    if (!coin || coin.length < 2) { await reply('❓ Which coin?\nExample: *agent crypto btc*\nCoins: btc, eth, bnb, sol, xrp, ada, doge, shib, matic...'); return }
+                    try {
+                        await react('💰')
+                        const r = await adv.crypto_price(coin)
+                        if (!r.success) { await reply('❌ ' + r.error); return }
+                        const fn = n => n ? (n >= 1e9 ? (n/1e9).toFixed(2)+'B' : n >= 1e6 ? (n/1e6).toFixed(2)+'M' : n >= 1e3 ? (n/1e3).toFixed(2)+'K' : n.toFixed(4)) : 'N/A'
+                        await reply(
+                            '╭══〘 *💰 ' + r.name + ' (' + r.symbol + ')* 〙═⊷\n' +
+                            '┃ 💵 Price: *$' + (r.price_usd?.toLocaleString() || 'N/A') + '*\n' +
+                            '┃ ' + r.trend + ' 24h Change: *' + r.price_change_24h + '%*\n' +
+                            '┃ 📈 24h High: *$' + fn(r.high_24h) + '*   📉 Low: *$' + fn(r.low_24h) + '*\n' +
+                            '┃ 💹 Market Cap: *$' + fn(r.market_cap) + '*\n' +
+                            '┃ 🔄 24h Volume: *$' + fn(r.volume_24h) + '*\n' +
+                            '┃ 🏆 Rank: *#' + (r.rank || 'N/A') + '*\n' +
+                            '╰══════════════════⊷'
+                        )
+                    } catch(e) { await react('❌'); await reply('❌ Crypto check failed: ' + e.message) }
+                    return
+                }
+
+                // ══ CURRENCY CONVERT ══════════════════════════════════════════════
+                if (intent === 'currency_convert') {
+                    const cM = text.match(/(\d+(?:\.\d+)?)\s*([A-Za-z]{3})\s+(?:to|in|into)\s+([A-Za-z]{3})/i)
+                        || text.match(/(?:convert|exchange)\s+(\d+(?:\.\d+)?)\s*([A-Za-z]{3})\s+(?:to|into)\s+([A-Za-z]{3})/i)
+                    if (!cM) { await reply('❓ Format: *agent convert 100 USD to KES*\nOr: *agent 500 KES to USD*'); return }
+                    try {
+                        await react('💱')
+                        const r = await adv.currency(cM[1] || '1', cM[2], cM[3])
+                        if (!r.success) { await reply('❌ ' + r.error); return }
+                        await reply(
+                            '╭══〘 *💱 CURRENCY CONVERSION* 〙═⊷\n' +
+                            '┃ 💰 *' + r.amount + ' ' + r.from + '* = *' + r.result + ' ' + r.to + '*\n' +
+                            '┃ 📊 Rate: 1 ' + r.from + ' = ' + r.rate + ' ' + r.to + '\n' +
+                            '╰══════════════════⊷'
+                        )
+                    } catch(e) { await react('❌'); await reply('❌ Conversion failed: ' + e.message) }
+                    return
+                }
+
+                // ══ NEWS SEARCH ═══════════════════════════════════════════════════
+                if (intent === 'news_search') {
+                    const topicM = text.match(/(?:news|latest|breaking|top)\s+(?:news\s+)?(?:about|on|for|regarding)?\s*(.+)/i)
+                        || text.match(/what'?s\s+happening\s+(?:with|in)?\s*(.+)/i)
+                    const topic = (topicM ? topicM[1].trim() : 'world news') || 'world news'
+                    try {
+                        await react('📰')
+                        const r = await adv.news(topic)
+                        if (!r.success) { await reply('❌ Could not fetch news: ' + r.error); return }
+                        const lines = r.articles.map((a, i) => (i+1) + '. *' + a.title.slice(0, 70) + '*\n   📰 ' + a.source + (a.pubDate ? '  |  ' + a.pubDate : '')).join('\n\n')
+                        await reply('╭══〘 *📰 NEWS: ' + topic.toUpperCase().slice(0, 25) + '* 〙═⊷\n\n' + lines + '\n\n╰══════════════════⊷')
+                    } catch(e) { await react('❌'); await reply('❌ News failed: ' + e.message) }
+                    return
+                }
+
+                // ══ MOVIE INFO ════════════════════════════════════════════════════
+                if (intent === 'movie_search') {
+                    const mvM = text.match(/(?:movie|film|show|series)\s+(?:info|about|details?|rating|review|cast|plot|summary)?\s*(?:of\s+|for\s+)?(.+)/i)
+                        || text.match(/(?:tell\s+me\s+about)\s+(?:the\s+(?:movie|film)\s+)?(.+)/i)
+                    const title = (mvM ? mvM[1].trim().replace(/[?.]/g, '').trim() : text.replace(/movie|film|info|about|details|rating|review/gi, '').trim()) || null
+                    if (!title || title.length < 2) { await reply('❓ Which movie?\nExample: *agent movie Inception*'); return }
+                    try {
+                        await react('🎬')
+                        const r = await adv.movie_info(title)
+                        if (!r.success) { await reply('❌ ' + r.error); return }
+                        const plot = (r.Plot || 'N/A').match(/.{1,70}/g)?.slice(0, 3).map(l => '┃ ' + l).join('\n') || '┃ N/A'
+                        await reply(
+                            '╭══〘 *🎬 ' + r.Title + '* 〙═⊷\n' +
+                            '┃ 📅 Year: *' + r.Year + '*   ⏱️ Runtime: *' + r.Runtime + '*\n' +
+                            '┃ 🎭 Genre: *' + r.Genre + '*\n' +
+                            '┃ 🌟 IMDB: *' + r.imdbRating + '/10*   Votes: ' + r.imdbVotes + '\n' +
+                            '┃ 🏆 Awards: ' + (r.Awards || 'N/A').slice(0, 60) + '\n' +
+                            '┃ 🎬 Director: ' + (r.Director || 'N/A') + '\n' +
+                            '┃ 🎭 Cast: ' + (r.Actors || 'N/A').slice(0, 80) + '\n' +
+                            '┃ 🌍 Country: ' + r.Country + '   🗣️ ' + r.Language + '\n' +
+                            '┃\n┃ 📖 *Plot:*\n' + plot + '\n' +
+                            '╰══════════════════⊷'
+                        )
+                    } catch(e) { await react('❌'); await reply('❌ Movie lookup failed: ' + e.message) }
+                    return
+                }
+
+                // ══ IP INFO ═══════════════════════════════════════════════════════
+                if (intent === 'ip_lookup') {
+                    const ipM = text.match(/(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/)
+                        || text.match(/(?:ip\s+(?:info|lookup|check|locate|trace)?\s+)([\w.]+)/i)
+                    if (!ipM) { await reply('❓ Include an IP address.\nExample: *agent ip info 8.8.8.8*'); return }
+                    try {
+                        await react('🌍')
+                        const r = await adv.ip_info(ipM[1])
+                        if (!r.success) { await reply('❌ ' + r.error); return }
+                        await reply(
+                            '╭══〘 *🌍 IP INFO* 〙═⊷\n' +
+                            '┃ 📡 IP: *' + r.query + '*\n' +
+                            '┃ 🌍 Location: *' + r.city + ', ' + r.regionName + ', ' + r.country + '*\n' +
+                            '┃ 🗺️ Coordinates: ' + r.lat + ', ' + r.lon + '\n' +
+                            '┃ ⏰ Timezone: *' + r.timezone + '*\n' +
+                            '┃ 🏢 ISP: *' + r.isp + '*\n' +
+                            '┃ 🏗️ Org: ' + (r.org || 'N/A') + '\n' +
+                            '┃ 📱 Mobile: ' + (r.mobile ? '✅' : '❌') + '   🛡️ Proxy: ' + (r.proxy ? '⚠️ Yes' : '✅ No') + '   ☁️ Hosting: ' + (r.hosting ? 'Yes' : 'No') + '\n' +
+                            '╰══════════════════⊷'
+                        )
+                    } catch(e) { await react('❌'); await reply('❌ IP lookup failed: ' + e.message) }
+                    return
+                }
+
+                // ══ SPEEDTEST ═════════════════════════════════════════════════════
+                if (intent === 'speedtest') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    try {
+                        await react('⚡')
+                        await reply('⏳ Running speed test... (takes ~15 seconds)')
+                        const r = await adv.speedtest()
+                        if (!r.success) { await reply('❌ ' + r.error); return }
+                        await reply('╭══〘 *⚡ SPEEDTEST* 〙═⊷\n' + fmt(r.output) + '\n╰══════════════════⊷')
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+
+                // ══ ENCODE TEXT ═══════════════════════════════════════════════════
+                if (intent === 'encode_text') {
+                    const typeM = text.match(/\b(base64|hex|binary|url|morse|rot13|reverse)\b/i)
+                    const encType = typeM ? typeM[1] : 'base64'
+                    const rawText = text.replace(/encode|encrypt|convert|to\s+(base64|hex|binary|url|morse|rot13|reverse)/gi, '').trim()
+                    if (!rawText) { await reply('❓ What to encode?\nExample: *agent encode base64 Hello World*\nTypes: base64, hex, binary, url, morse, rot13, reverse'); return }
+                    const r = adv.encode(rawText, encType)
+                    if (!r.success) { await reply('❌ ' + r.error); return }
+                    await reply(
+                        '╭══〘 *🔐 ENCODED* 〙═⊷\n' +
+                        '┃ Type: *' + encType.toUpperCase() + '*\n' +
+                        '┃ Input: _' + rawText.slice(0, 60) + '_\n' +
+                        '┃\n' +
+                        (r.result.match(/.{1,70}/g) || [r.result]).map(l => '┃ ' + l).join('\n') + '\n' +
+                        '╰══════════════════⊷'
+                    )
+                    return
+                }
+
+                // ══ DECODE TEXT ═══════════════════════════════════════════════════
+                if (intent === 'decode_text') {
+                    const typeM2 = text.match(/\b(base64|hex|binary|url|morse)\b/i)
+                    const decType = typeM2 ? typeM2[1] : 'base64'
+                    const rawText2 = text.replace(/decode|decrypt|convert\s+back|from\s+(base64|hex|binary|url|morse)/gi, '').trim()
+                    if (!rawText2) { await reply('❓ What to decode?\nExample: *agent decode base64 SGVsbG8gV29ybGQ=*'); return }
+                    const r2 = adv.decode(rawText2, decType)
+                    if (!r2.success) { await reply('❌ ' + r2.error); return }
+                    await reply('╭══〘 *🔓 DECODED* 〙═⊷\n┃ Type: *' + decType.toUpperCase() + '*\n┃ Result: *' + r2.result.slice(0, 300) + '*\n╰══════════════════⊷')
+                    return
+                }
+
+                // ══ HASH TEXT ═════════════════════════════════════════════════════
+                if (intent === 'hash_text') {
+                    const algoM = text.match(/\b(md5|sha1|sha256|sha512|sha3)\b/i)
+                    const algo = algoM ? algoM[1] : 'md5'
+                    const hashInput = text.replace(/hash|md5|sha1|sha256|sha512|sha3|generate|of|this|text|string|checksum/gi, '').trim()
+                    if (!hashInput) { await reply('❓ What to hash?\nExample: *agent hash sha256 mypassword*\nAlgos: md5, sha1, sha256, sha512'); return }
+                    const hr = adv.hash(hashInput, algo)
+                    if (!hr.success) { await reply('❌ ' + hr.error); return }
+                    await reply('╭══〘 *#️⃣ HASH* 〙═⊷\n┃ Algo: *' + hr.algo.toUpperCase() + '*\n┃ Input: _' + hashInput.slice(0, 60) + '_\n┃\n┃ ' + hr.result + '\n╰══════════════════⊷')
+                    return
+                }
+
+                // ══ TRUTH OR DARE ═════════════════════════════════════════════════
+                if (intent === 'truth_or_dare') {
+                    const isTruth = /\btruth\b/i.test(text) && !/\bdare\b/i.test(text)
+                    const isDare  = /\bdare\b/i.test(text) && !/\btruth\b/i.test(text)
+                    const pick    = isTruth ? adv.truth() : isDare ? adv.dare() : (Math.random() > 0.5 ? adv.truth() : adv.dare())
+                    const emoji   = pick.type === 'truth' ? '🤔' : '😈'
+                    await reply('╭══〘 *' + emoji + ' ' + pick.type.toUpperCase() + '* 〙═⊷\n┃\n┃ ' + pick.text + '\n┃\n╰══════════════════⊷')
+                    return
+                }
+
+                // ══ WORD OF THE DAY ═══════════════════════════════════════════════
+                if (intent === 'word_day') {
+                    const r = adv.word_of_day()
+                    await reply('╭══〘 *📚 WORD OF THE DAY* 〙═⊷\n┃ 📖 *' + r.word + '*\n┃\n' + (r.definitions || []).map(d => '┃ 💡 ' + d).join('\n') + '\n╰══════════════════⊷')
+                    return
+                }
+
+                // ══ HOROSCOPE ════════════════════════════════════════════════════
+                if (intent === 'horoscope_check') {
+                    const signs = ['aries','taurus','gemini','cancer','leo','virgo','libra','scorpio','sagittarius','capricorn','aquarius','pisces']
+                    const signM = text.match(new RegExp('\\b(' + signs.join('|') + ')\\b', 'i'))
+                    const sign = signM ? signM[1].toLowerCase() : 'aries'
+                    try {
+                        await react('⭐')
+                        const r = await adv.horoscope(sign)
+                        const EMOJI = {aries:'♈',taurus:'♉',gemini:'♊',cancer:'♋',leo:'♌',virgo:'♍',libra:'♎',scorpio:'♏',sagittarius:'♐',capricorn:'♑',aquarius:'♒',pisces:'♓'}
+                        await reply(
+                            '╭══〘 *' + (EMOJI[sign] || '⭐') + ' HOROSCOPE — ' + sign.toUpperCase() + '* 〙═⊷\n' +
+                            '┃ 📅 ' + (r.date || new Date().toDateString()) + '\n' +
+                            '┃\n' +
+                            (r.text || '').match(/.{1,75}/g)?.map(l => '┃ ' + l).join('\n') + '\n' +
+                            '╰══════════════════⊷'
+                        )
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+
+                // ══ RIDDLE ════════════════════════════════════════════════════════
+                if (intent === 'riddle_check') {
+                    const r = adv.get_riddle()
+                    await reply('╭══〘 *🧩 RIDDLE* 〙═⊷\n┃\n┃ ' + r.question + '\n┃\n┃ _Reply "answer" to reveal!_\n╰══════════════════⊷')
+                    if (!global.db.data.riddles) global.db.data.riddles = {}
+                    global.db.data.riddles[chat] = r.answer
+                    setTimeout(() => { try { if (global.db.data.riddles?.[chat]) delete global.db.data.riddles[chat] } catch(_) {} }, 120000)
+                    return
+                }
+
+                // ══ MOTIVATIONAL QUOTE ════════════════════════════════════════════
+                if (intent === 'quote_check') {
+                    try {
+                        const r = await adv.get_quote()
+                        await reply('╭══〘 *💬 QUOTE* 〙═⊷\n┃\n┃ _"' + r.quote + '"_\n┃\n┃ — *' + r.author + '*\n╰══════════════════⊷')
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+
+                // ══ GROUP ACTIVITY ════════════════════════════════════════════════
+                if (intent === 'group_activity') {
+                    if (!m.isGroup) { await reply('❓ Use this in a group.'); return }
+                    try {
+                        await react('📊')
+                        const meta   = await conn.groupMetadata(chat)
+                        const total  = meta.participants?.length || 0
+                        const admins = (meta.participants || []).filter(p => p.admin).length
+                        const created = meta.creation ? new Date(meta.creation * 1000).toLocaleDateString() : 'N/A'
+                        await reply(
+                            '╭══〘 *📊 GROUP STATS* 〙═⊷\n' +
+                            '┃ 📛 Name: *' + (meta.subject || 'N/A') + '*\n' +
+                            '┃ 👥 Total members: *' + total + '*\n' +
+                            '┃ 👑 Admins: *' + admins + '*\n' +
+                            '┃ 👤 Regular: *' + (total - admins) + '*\n' +
+                            '┃ 🗓️ Created: *' + created + '*\n' +
+                            '┃ 👤 Creator: @' + (meta.owner || meta.creator || '?').split('@')[0] + '\n' +
+                            '┃ 🔒 Restricted: *' + (meta.restrict ? 'Yes' : 'No') + '*\n' +
+                            '┃ ✏️ Messaging: *' + (meta.announce ? 'Admins only' : 'Everyone') + '*\n' +
+                            '╰══════════════════⊷'
+                        )
+                    } catch(e) { await react('❌'); await reply('❌ ' + e.message) }
+                    return
+                }
+
+                // ══ STALK USER ════════════════════════════════════════════════════
+                if (intent === 'stalk_user') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    const mentions = m.mentionedJid || []
+                    const rawNumS = text.match(/\+?(\d{7,15})/)
+                    const targetS = mentions[0] || (rawNumS ? rawNumS[1] + '@s.whatsapp.net' : null)
+                    if (!targetS) { await reply('❓ Tag or provide the number.\nExample: *agent stalk @user*'); return }
+                    await react('👀')
+                    await reply('👀 Tracking *@' + targetS.split('@')[0] + '* — will notify when they come online!\n_Runs for 30 minutes._')
+                    let notified = 0
+                    const trackInterval = setInterval(async () => {
+                        try {
+                            const presence = conn.presences?.[targetS]?.[targetS]
+                            if (presence?.lastKnownPresence === 'available' && notified < 5) {
+                                notified++
+                                await conn.sendMessage(chat, { text: '🔔 *STALK ALERT!*\n👤 @' + targetS.split('@')[0] + ' just came *ONLINE!* 🟢\n⏰ ' + new Date().toLocaleTimeString() }, { quoted: m })
+                            }
+                        } catch(_) {}
+                    }, 15000)
+                    setTimeout(() => {
+                        clearInterval(trackInterval)
+                        conn.sendMessage(chat, { text: '⏰ Stalk tracking for @' + targetS.split('@')[0] + ' ended (30 min limit).' }).catch(() => {})
+                    }, 30 * 60 * 1000)
+                    return
+                }
+
+                // ══ CHECK ONLINE ══════════════════════════════════════════════════
+                if (intent === 'check_online') {
+                    const mentions = m.mentionedJid || []
+                    const rawNumO = text.match(/\+?(\d{7,15})/)
+                    const targetO = mentions[0] || (rawNumO ? rawNumO[1] + '@s.whatsapp.net' : null)
+                    if (!targetO) { await reply('❓ Tag or provide the number.\nExample: *agent check online @user*'); return }
+                    try {
+                        await react('🔍')
+                        const status = await conn.fetchStatus(targetO).catch(() => null)
+                        const presence = conn.presences?.[targetO]?.[targetO]
+                        const lastSeen = presence?.lastSeen ? new Date(presence.lastSeen * 1000).toLocaleString() : 'Unknown'
+                        const isOnline = presence?.lastKnownPresence === 'available'
+                        await reply(
+                            '╭══〘 *🔍 ONLINE STATUS* 〙═⊷\n' +
+                            '┃ 👤 @' + targetO.split('@')[0] + '\n' +
+                            '┃ 🟢 Status: *' + (isOnline ? 'ONLINE ✅' : 'Offline ❌') + '*\n' +
+                            '┃ 👁️ Last seen: *' + lastSeen + '*\n' +
+                            (status?.status ? '┃ 📝 Bio: _' + status.status.slice(0, 60) + '_\n' : '') +
+                            '╰══════════════════⊷'
+                        )
+                    } catch(e) { await react('❌'); await reply('❌ Could not check status: ' + e.message) }
+                    return
+                }
+
+                // ══ BROADCAST TO CONTACTS ═════════════════════════════════════════
+                if (intent === 'broadcast_contacts') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    const bcastM = text.match(/(?:broadcast|blast|send)\s+(?:to\s+all\s+(?:my\s+|saved\s+)?contacts?)?\s*:?\s*(.+)/i)
+                    const bcastMsg = bcastM ? bcastM[1].trim() : null
+                    if (!bcastMsg) { await reply('❓ What message to broadcast?\nExample: *agent broadcast: Hello everyone!*'); return }
+                    try {
+                        await react('📡')
+                        const contacts = Object.keys(conn.chats || {}).filter(j => j.endsWith('@s.whatsapp.net') && j !== conn.user?.id)
+                        if (!contacts.length) { await reply('❓ No contacts in chat list.'); return }
+                        await reply('⏳ Broadcasting to *' + contacts.length + '* contacts...')
+                        let sent = 0, failed = 0
+                        for (const jid of contacts.slice(0, 50)) {
+                            try { await conn.sendMessage(jid, { text: bcastMsg }); sent++ } catch(_) { failed++ }
+                            await new Promise(r => setTimeout(r, 500))
+                        }
+                        await reply('✅ Broadcast done!\n📨 Sent: *' + sent + '*   ❌ Failed: *' + failed + '*')
+                    } catch(e) { await reply('❌ Broadcast failed: ' + e.message) }
+                    return
+                }
+
+                // ══ BOT UPDATE ════════════════════════════════════════════════════
+                if (intent === 'bot_update') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    try {
+                        await react('⬆️')
+                        await reply('⏳ Pulling latest code from GitHub...')
+                        const { runShell } = require('../Library/actions/agent')
+                        const r = await runShell('git pull origin main 2>&1 | tail -10')
+                        await reply('╭══〘 *⬆️ BOT UPDATE* 〙═⊷\n' + fmt(r.output || r.error || 'No output') + '\n╰══════════════════⊷\n\n_Restart to apply: *agent pm2 restart bera*_')
+                    } catch(e) { await reply('❌ Update failed: ' + e.message) }
+                    return
+                }
+
+                // ══ CPU STATS ═════════════════════════════════════════════════════
+                if (intent === 'cpu_stats') {
+                    try {
+                        await react('💻')
+                        const os = require('os')
+                        const cpus = os.cpus()
+                        const load = os.loadavg()
+                        await reply(
+                            '╭══〘 *💻 CPU INFO* 〙═⊷\n' +
+                            '┃ 🖥️ Model: *' + (cpus[0]?.model || 'Unknown').trim() + '*\n' +
+                            '┃ ⚙️ Cores: *' + cpus.length + '*\n' +
+                            '┃ ⏱️ Load: *' + load.map(l => l.toFixed(2)).join(' | ') + '* (1m|5m|15m)\n' +
+                            '┃ 🔄 Speed: *' + (cpus[0]?.speed || 'N/A') + ' MHz*\n' +
+                            '╰══════════════════⊷'
+                        )
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+
+                // ══ RAM STATS ═════════════════════════════════════════════════════
+                if (intent === 'ram_stats') {
+                    try {
+                        await react('🧠')
+                        const os = require('os')
+                        const total = (os.totalmem() / 1073741824).toFixed(2)
+                        const free  = (os.freemem()  / 1073741824).toFixed(2)
+                        const used  = (os.totalmem() / 1073741824 - os.freemem() / 1073741824).toFixed(2)
+                        const pct   = ((os.totalmem() - os.freemem()) / os.totalmem() * 100).toFixed(1)
+                        const bar   = '█'.repeat(Math.round(pct/10)) + '░'.repeat(10 - Math.round(pct/10))
+                        await reply('╭══〘 *🧠 RAM USAGE* 〙═⊷\n┃ [' + bar + '] ' + pct + '%\n┃ Total: *' + total + ' GB*   Free: *' + free + ' GB*   Used: *' + used + ' GB*\n╰══════════════════⊷')
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+
+                // ══ DISK STATS ════════════════════════════════════════════════════
+                if (intent === 'disk_stats') {
+                    if (!isOwner) { await reply('❌ Owner only.'); return }
+                    try {
+                        await react('💽')
+                        const { runShell } = require('../Library/actions/agent')
+                        const r = await runShell('df -h / | tail -1')
+                        const parts = (r.output || '').trim().split(/\s+/)
+                        await reply('╭══〘 *💽 DISK USAGE* 〙═⊷\n┃ Total: *' + (parts[1]||'?') + '*   Used: *' + (parts[2]||'?') + '*   Free: *' + (parts[3]||'?') + '*   *' + (parts[4]||'?') + '*\n╰══════════════════⊷')
+                    } catch(e) { await reply('❌ ' + e.message) }
+                    return
+                }
+
+
+                // ── Show settings ────────────────────────────────────────────────
+                  if (intent === 'show_settings') {
+                      try {
+                          await react('⚙️')
+                          const db = global.db?.data || {}
+                          const s = db.settings || {}
+                          const ai = db.chatbera || {}
+                          const isGroup = m.isGroup
+                          const gData = isGroup ? (db.groups?.[chat] || {}) : {}
+
+                          const bool = v => (v === true || v === 1 || v === 'true') ? '✅ On' : '❌ Off'
+
+                          let lines = '╭══〘 *⚙️ BOT SETTINGS* 〙═⊷\n'
+
+                          // AI / Chatbera
+                          lines += '┃ *🤖 AI Auto-reply*\n'
+                          lines += '┃  Global: ' + bool(getToggle(global.db?.data || {}, 'chatbera')) + '\n'
+                          if (isGroup) {
+                              lines += '┃  This group: ' + bool(gData.chatbera) + '\n'
+                          } else {
+                              lines += '┃  Private DMs: ' + bool(ai.allowPrivate !== false) + '\n'
+                          }
+                          lines += '┃\n'
+
+                          // General toggles
+                          lines += '┃ *🔧 General*\n'
+                          if (s.prefix !== undefined)  lines += '┃  Prefix: *' + (s.prefix || 'none') + '*\n'
+                          if (s.language !== undefined) lines += '┃  Language: *' + s.language + '*\n'
+                          lines += '┃  Read receipts: ' + bool(s.readReceipts) + '\n'
+                          lines += '┃  Auto-react: ' + bool(s.autoReact) + '\n'
+                          lines += '┃\n'
+
+                          // Group-specific
+                          if (isGroup) {
+                              lines += '┃ *👥 Group Protections*\n'
+                              lines += '┃  Anti-link: ' + bool(gData.antilink) + '\n'
+                              lines += '┃  Anti-delete: ' + bool(gData.antidelete) + '\n'
+                              lines += '┃  Welcome: ' + bool(gData.welcome) + '\n'
+                              lines += '┃  Goodbye: ' + bool(gData.bye) + '\n'
+                              lines += '┃  Anti-spam: ' + bool(gData.antispam) + '\n'
+                              lines += '┃  Bad-words: ' + bool(gData.badwords) + '\n'
+                              lines += '┃\n'
+                          }
+
+                          lines += '┃ 💡 Use *.settings* for the full settings panel\n'
+                          lines += '╰══════════════════⊷'
+
+                          await reply(lines)
+                      } catch(e) { await reply('❌ Could not read settings: ' + e.message) }
+                      return
+                  }
+
+                  // ── Fallback: delegate remaining intents to bera.js handleAction ─
                 // This handles: github_create_repo, github_list_repos, github_delete_repo,
                 // github_create_project, github_push_file, github_create_issue, github_fork,
                 // github_branches, github_create_branch, github_commits, github_repo_info,
@@ -3352,23 +4524,43 @@ const handleMessage = async (conn, rawMsg) => {
                     }
                 }
 
-                // ── DEFAULT: route any unhandled "Bera <text>" through the FULL AGENT LOOP ──
-                // This gives the AI access to every tool: cmd (any bot command),
-                // writefile, mkdir, bash, gitclone, gitpush, gitrepo, pm2, etc.
-                // So "Bera ping", "Bera build me a stopwatch", "Bera kick @x" all
-                // get executed instead of just chatted about.
+                // ── DEFAULT: conversational turns take the FAST PATH; the
+                // rest go through the FULL AGENT LOOP (every tool: cmd,
+                // writefile, bash, gitclone, pm2, …) so "Bera build me a
+                // stopwatch", "Bera kick @x" get executed, while "Agent,
+                // niambie hadithi…" answers in seconds on the chat route
+                // instead of ~1 minute in the agent loop (2026-12-09).
                 try {
-                    console.log('[BERA-AGENT] 🤖 Routing to full agent loop:', text.slice(0, 60))
-                    const { generateAdvancedReply } = require('../Library/actions/beraai')
+                    const { generateAdvancedReply, generateFastReply } = require('../Library/actions/beraai')
+                    const { classifyFastPath } = require('../Library/actions/fast-path')
                     conn.sendPresenceUpdate('composing', chat).catch(() => {})
                     react('🤖')
+                    const normalizedSender = String(sender || '').replace(/:\d+@/, '@').toLowerCase()
                     // Strip the leading "Bera" so the AI sees the real instruction
-                    const cleaned = text.replace(/^\s*bera[,:\s]+/i, '').replace(/^\s*agent[,:\s]+/i, '').trim() || text
-                    const result = await generateAdvancedReply(cleaned, chat, conn, m, { agentMode: true, MAX_LOOPS: 12 })
+                    const cleaned = text.replace(/^\s*bera[, :\s]+/i, '').trim() || text
+                    // Mirror the message language unless a preference was
+                    // explicitly stored (defaulting to English made a
+                    // Swahili story request answer in English).
+                    const { resolveReplyLanguage } = require('../Library/actions/language-routing')
+                    const languagePreference = resolveReplyLanguage(cleaned, global.db?.data?.chatbera?.languagePreferences?.[normalizedSender])
+                    const fast = classifyFastPath(cleaned, intent)
+                    let result
+                    if (fast.fast) {
+                        console.log(`[BERA-AGENT] ⚡ Fast path (intent=${intent}, kind=${fast.kind}, lang=${languagePreference}):`, text.slice(0, 60))
+                        result = await generateFastReply(cleaned, chat, conn, m, { kind: fast.kind, languagePreference })
+                    } else {
+                        console.log('[BERA-AGENT] 🤖 Routing to full agent loop:', text.slice(0, 60))
+                        result = await generateAdvancedReply(cleaned, chat, conn, m, { agentMode: true, MAX_LOOPS: 12, languagePreference })
+                    }
                     if (result && result.success && result.reply) {
-                        await reply(result.reply)
+                        // Voice mode replaces the text reply when it works
+                        // (long replies still arrive as text). skipVoice is
+                        // set by preDispatch branches that already sent audio.
+                        const voiced = !result.skipVoice && await sendOptInVoiceReply(conn, m, result.reply, languagePreference === 'mixed' ? 'auto' : languagePreference)
+                        if (!voiced) await reply(result.reply)
                     } else if (result && result.reply) {
-                        await reply(result.reply)
+                        const voiced = !result.skipVoice && await sendOptInVoiceReply(conn, m, result.reply, languagePreference === 'mixed' ? 'auto' : languagePreference)
+                        if (!voiced) await reply(result.reply)
                     } else {
                         await reply('🤖 (no response)')
                     }
@@ -3380,31 +4572,42 @@ const handleMessage = async (conn, rawMsg) => {
             }
             // ═══════════════════════════════════════════════════════════════
 
-            // ── ChatBera mode: reply as the owner when activated ──────────────
-            // ChatBera: global mode OR per-chat mode
-            // Does NOT fire when the agent already handled the message (bera mentioned)
-            const chatberaGlobal = global.db?.data?.chatbera?.globalEnabled
-            const chatberaChat   = global.db?.data?.chatbera?.enabled?.[chat]
-            const chatberaOn = chatberaGlobal || chatberaChat
-            // Skip if message is from a group (PMs only) unless group mode enabled
-            const chatberaGroupOk = global.db?.data?.chatbera?.groupEnabled || false
-            if (chatberaOn && !m.fromMe && text && !_agentAllowed && (!m.isGroup || chatberaGroupOk)) {
-                console.log('[CHATBERA] 🔥 Triggered for msg:', text.slice(0, 30), '| from:', sender)
+            // ── Ghost Mode passive learning ───────────────────────────────────
+            // Always active — silently learns from every incoming DM (even when ghost is OFF)
+            if (!m.fromMe && !m.isGroup && text) {
                 try {
-                    const { generateAdvancedReply } = require('../Library/actions/beraai')
-                    conn.sendPresenceUpdate('composing', chat).catch(() => {})
-                    await new Promise(r => setTimeout(r, 800 + Math.random() * 1500))
-                    const result = await generateAdvancedReply(text, chat, conn, m)
-                    if (result.success && result.reply) {
-                        if (result.toolUsed) {
-                            await conn.sendMessage(chat, { react: { text: '🔧', key: m.key } }).catch(() => {})
+                    const _gp = handlers.find(h => typeof h?.learnMessage === 'function')
+                    if (_gp) _gp.learnMessage(sender.split('@')[0], m.pushName || sender.split('@')[0], text).catch(() => {})
+                } catch {}
+            }
+
+            // ── Ghost Mode auto-reply: respond as Bruce Bera ──────────────────
+            // Fires ONLY when: ghost is ON, DM (not group), not from bot, no agent trigger
+            const _ghostOn = global.db?.data?.ghost?.enabled === true
+            if (_ghostOn && !m.fromMe && text && !_agentAllowed && !m.isGroup) {
+                try {
+                    const _gp = handlers.find(h => typeof h?.generateGhostReply === 'function')
+                    if (_gp) {
+                        conn.sendPresenceUpdate('composing', chat).catch(() => {})
+                        await new Promise(r => setTimeout(r, 600 + Math.random() * 1400))
+                        const _gr = await _gp.generateGhostReply(sender.split('@')[0], text, m.pushName || '')
+                        if (_gr) {
+                            await conn.sendMessage(chat, { text: _gr }, { quoted: m })
+                            // Register the bot-sent text so ChatBera style
+                            // learning never mistakes this reply for one of
+                            // Bera's own messages when it echoes back fromMe.
+                            try {
+                                if (global.db?.data) {
+                                    const { registerSentReply } = require('../Library/actions/style-learning')
+                                    const ghostStore = global.db.data.chatbera || (global.db.data.chatbera = {})
+                                    if (registerSentReply(ghostStore, chat, _gr)) debouncedDbWrite()
+                                }
+                            } catch {}
                         }
-                        await conn.sendMessage(chat, { text: result.reply }, { quoted: m })
+                        conn.sendPresenceUpdate('paused', chat).catch(() => {})
                     }
-                    conn.sendPresenceUpdate('paused', chat).catch(() => {})
-                } catch (e) {
-                    console.error('[CHATBERA]', e.message)
-                }
+                } catch (e) { console.error('[GHOST]', e?.message || e) }
+                return
             }
 
             return  // ← FAST EXIT: no handler loops for non-commands
@@ -3414,15 +4617,7 @@ const handleMessage = async (conn, rawMsg) => {
         const handler = commandMap.get(command)
         if (!handler) return
 
-        if (!authorized) {
-            return conn.sendMessage(chat, {
-                text:
-                    `╭══〘 *🔒 PRIVATE MODE* 〙═⊷\n` +
-                    `┃❍ Bera AI is currently in private mode.\n` +
-                    `┃❍ Only the owner can use the bot right now.\n` +
-                    `╰══════════════════⊷`
-            }, { quoted: m })
-        }
+        if (!authorized) return
 
         const user = getUser(sender)
         checkLimit(user, isOwner)
@@ -3432,12 +4627,18 @@ const handleMessage = async (conn, rawMsg) => {
         global.db.data.stats.totalCommands = (global.db.data.stats.totalCommands || 0) + 1
         debouncedDbWrite()  // batch DB writes — much faster than awaiting every time
 
-        const isGroup = m.isGroup || (chat && chat.includes('@g.us')) || false
-        const isAdmin = isGroup
-            ? ((await (async()=>{ try{ const meta = await conn.groupMetadata(chat); const me = conn.user?.id?.split(':')[0]+'@s.whatsapp.net'; return (meta.participants||[]).some(p=>p.id===me && p.admin) }catch{return false} })()))
-            : false
+        const access = await getAccessContext({ conn, chat, sender, isOwner, authorized })
+        const policy = authorizeCommand(command, access)
+        if (!policy.allowed) {
+            return sendGroupReply(conn, m, `⛔ ${policy.reason}`, { cardTitle: command.toUpperCase(), cardSubtitle: 'BOT PERMISSION', cardType: 'permission' })
+        }
+        const isGroup = access.isGroup
+        const isAdmin = access.isAdmin
+        const beraAiCommands = new Set(['bera', 'agent', 'chatbot', 'beraclone', 'apidocs', 'scaffold', 'create', 'init', 'replit', 'rpl'])
+        const isBeraAiCommand = handler?.isBeraAI === true || beraAiCommands.has(command)
+        const commandConn = cardConnection(conn, m, isBeraAiCommand ? 'AGENT' : command.toUpperCase(), isBeraAiCommand ? 'WHATSAPP AGENT' : 'BOT COMMAND')
         const ctx = {
-            conn,
+            conn: commandConn,
             m,
             text: body,
             args,
@@ -3448,23 +4649,51 @@ const handleMessage = async (conn, rawMsg) => {
             isOwner,
             isGroup,
             isAdmin,
+            isBotAdmin: access.isBotAdmin,
+            isSenderAdmin: access.isSenderAdmin,
+            isSudo: access.isSudo,
+            metadata: access.metadata,
+            role: access.role,
+            permission: policy.policy,
             isAuthorized: authorized,
-            reply: (txt) => conn.sendMessage(chat, { text: String(txt) }, { quoted: m }),
+            getRegistryHelp: () => {
+                try {
+                    const { generateHelp } = require('../Library/lib/command-registry')
+                    return generateHelp(commandMap, { prefix })
+                } catch { return null }
+            },
+            reply: (txt, extra = {}) => sendGroupReply(conn, m, String(txt), {
+                ...extra,
+                cardTitle: extra.cardTitle || (isBeraAiCommand ? 'AGENT' : command.toUpperCase()),
+                cardSubtitle: extra.cardSubtitle || (isBeraAiCommand ? 'WHATSAPP AGENT' : 'BOT COMMAND'),
+            }),
+            react: (e) => commandConn.sendMessage(chat, { react: { text: e, key: m.key } }).catch(() => {}),
         }
 
-        if (global.db?.data?.settings?.autoTyping !== false) {
+        if (getToggle(global.db?.data || {}, 'autoTyping')) {
             conn.sendPresenceUpdate('composing', chat).catch(() => {})
         }
 
         if (typeof handler === 'function') {
             await handler(m, ctx)
+        } else if (typeof handler?.run === 'function') {
+            const extCtx = {
+                ...ctx,
+                jid: chat,
+                from: sender,
+                groupId: ctx.isGroup ? chat : null,
+                mentionedJid: m.message?.extendedTextMessage?.contextInfo?.mentionedJid || [],
+                contextInfo:  m.msg?.contextInfo || m.message?.extendedTextMessage?.contextInfo || {},
+                safeSend: ctx.reply,
+            }
+            await handler.run(commandConn, m, args, extCtx)
         } else if (typeof handler?.all === 'function') {
             await handler.all(m, ctx)
         } else {
             console.warn('[HANDLER] No callable found for command:', command)
         }
 
-        if (global.db?.data?.settings?.autoTyping !== false) {
+        if (getToggle(global.db?.data || {}, 'autoTyping')) {
             conn.sendPresenceUpdate('paused', chat).catch(() => {})
         }
 
@@ -3476,14 +4705,19 @@ const handleMessage = async (conn, rawMsg) => {
 
 // ── runCommand: lets the AI agent invoke ANY built-in command by name ─────────
 // Constructs the same ctx object the normal command path uses, then calls the handler.
-const _RUNCMD_BLOCKLIST = new Set(['bera', 'agent', 'beratrigger', 'beratrig', 'beralisten', 'chatbot', 'eval', 'exec', 'shell', '$', '>'])
-const runCommand = async (commandName, argsString, m, conn) => {
+const _RUNCMD_BLOCKLIST = new Set([
+    'bera', 'agent', 'beratrigger', 'beratrig', 'beralisten', 'chatbot',
+    'apidocs', 'scaffold', 'create', 'init', 'replit', 'rpl'
+])
+const runCommand = async (commandName, argsString, m, conn, options = {}) => {
     try {
         const cmdLower = String(commandName || '').toLowerCase().trim().replace(/^[./!]+/, '')
         if (_RUNCMD_BLOCKLIST.has(cmdLower)) {
             return { success: false, error: `Command '${cmdLower}' is blocked from AI invocation to prevent recursion or abuse.` }
         }
-        const handler = commandMap.get(cmdLower)
+        // The imported movie search is registered as `tvshow` because `movie` is already a native info command.
+        const commandRoute = cmdLower === 'movie' && commandMap.has('tvshow') ? 'tvshow' : cmdLower
+        const handler = commandMap.get(commandRoute)
         if (!handler) return { success: false, error: `Unknown command: ${commandName}` }
 
         const text = String(argsString || '').trim()
@@ -3494,26 +4728,55 @@ const runCommand = async (commandName, argsString, m, conn) => {
             try { return isAuthorized(sender) } catch { return { authorized: false, isOwner: false } }
         })()
         const isOwner = !!_isOwn
-        const isGroup = !!(chat && chat.includes('@g.us'))
-        let isAdmin = false
-        if (isGroup) {
+        const access = await getAccessContext({ conn, chat, sender, isOwner, authorized: _authd })
+        const policy = authorizeCommand(commandRoute, access, { agent: true })
+        if (!policy.allowed) return { success: false, error: policy.reason }
+        const isGroup = access.isGroup
+        const isAdmin = access.isAdmin
+        const prefix = getPrefix()
+        const commandConn = cardConnection(conn, m, commandRoute.toUpperCase(), 'AGENT COMMAND')
+        const captured = []
+        const reply = async (txt, extra = {}) => {
+            captured.push(formatBeraCard(String(txt), {
+                enabled: extra.card !== false && extra.raw !== true,
+                title: extra.cardTitle || commandRoute.toUpperCase(),
+                subtitle: extra.cardSubtitle || 'AGENT COMMAND',
+                type: extra.cardType,
+                status: extra.cardStatus,
+                footer: extra.cardFooter,
+            }))
+            if (options.captureOnly) return
             try {
-                const meta = await conn.groupMetadata(chat)
-                const me = (sender || '')
-                isAdmin = (meta.participants || []).some(p => p.id === me && p.admin)
+                await sendGroupReply(conn, m, String(txt), {
+                    ...extra,
+                    cardTitle: extra.cardTitle || commandRoute.toUpperCase(),
+                    cardSubtitle: extra.cardSubtitle || 'AGENT COMMAND',
+                })
             } catch {}
         }
-        const prefix = getPrefix()
-        const captured = []
-        const reply = async (txt) => {
-            captured.push(String(txt))
-            try { await conn.sendMessage(chat, { text: String(txt) }, { quoted: m }) } catch {}
-        }
         const ctx = {
-            conn, m, text, args, command: cmdLower, sender, chat, prefix,
-            isOwner, isGroup, isAdmin, isAuthorized: !!_authd, reply
+            conn: commandConn, m, text, args, command: commandRoute, sender, chat, prefix,
+            isOwner, isGroup, isAdmin,
+            isBotAdmin: access.isBotAdmin,
+            isSenderAdmin: access.isSenderAdmin,
+            isSudo: access.isSudo,
+            role: access.role,
+            permission: policy.policy,
+            isAuthorized: !!_authd, reply
         }
         if (typeof handler === 'function') await handler(m, ctx)
+        else if (typeof handler?.run === 'function') {
+            const extCtx = {
+                ...ctx,
+                jid: chat,
+                from: sender,
+                groupId: !!(chat && chat.includes('@g.us')) ? chat : null,
+                mentionedJid: m.message?.extendedTextMessage?.contextInfo?.mentionedJid || [],
+                contextInfo:  m.msg?.contextInfo || m.message?.extendedTextMessage?.contextInfo || {},
+                safeSend: ctx.reply,
+            }
+            await handler.run(commandConn, m, args, extCtx)
+        }
         else if (typeof handler.all === 'function') await handler.all(m, ctx)
         else if (typeof handler.handler === 'function') await handler.handler(m, ctx)
         else return { success: false, error: 'Handler has no callable function.' }
@@ -3523,4 +4786,68 @@ const runCommand = async (commandName, argsString, m, conn) => {
     }
 }
 
-module.exports = { handleMessage, handleGroupEvents, handleReaction, handleAntiDelete, handleAntiEdit, runCommand }
+const findCommands = (query = '', limit = 20) => {
+    const needle = String(query || '').trim().toLowerCase().slice(0, 160)
+    const maxResults = Math.max(1, Math.min(30, Number(limit) || 20))
+    const records = []
+    const imported = new Map()
+    for (const [key, handler] of commandMap.entries()) {
+        const meta = handler?.importedMeta
+        if (meta) {
+            if (!imported.has(meta)) imported.set(meta, { meta, routes: new Set() })
+            imported.get(meta).routes.add(key)
+            continue
+        }
+        const description = [handler?.desc, handler?.description, handler?.help]
+            .find(value => typeof value === 'string' && value.trim()) || ''
+        records.push({ name: key, aliases: [], route: `.${key}`,
+            description: String(description).replace(/\s+/g, ' ').slice(0, 240),
+            usage: typeof handler?.usage === 'string' ? handler.usage.slice(0, 160) : '',
+            category: typeof handler?.category === 'string' ? handler.category.slice(0, 80) : '', source: 'Bera' })
+    }
+    try {
+        const bridge = require('../Library/lib/xadon-bridge')
+        for (const meta of bridge.allCommands || []) {
+            if (!imported.has(meta)) imported.set(meta, { meta, routes: new Set() })
+        }
+    } catch {}
+
+    for (const { meta, routes } of imported.values()) {
+        const registeredRoutes = [...routes].sort()
+        const aliases = Array.isArray(meta.alias) ? meta.alias.map(String) : []
+        const name = String(meta.name || registeredRoutes[0] || '')
+        const commandRoute = registeredRoutes.length ? `.${registeredRoutes[0]}` : `.beraextra ${name}`
+        const usage = typeof meta.usage === 'string'
+            ? meta.usage.replace(/^\S+/, commandRoute).slice(0, 160)
+            : commandRoute
+        records.push({ name,
+            aliases: aliases.filter(alias => !/xadon/i.test(alias)).slice(0, 20),
+            route: registeredRoutes.length ? registeredRoutes.map(name => `.${name}`).join(', ') : `.beraextra ${String(meta.name || '')}`,
+            description: String(meta.desc || meta.description || '').replace(/\s+/g, ' ').slice(0, 240),
+            usage,
+            category: typeof meta.category === 'string' ? meta.category.slice(0, 80) : '', source: 'Bera extra' })
+    }
+    const tokens = needle.split(/\s+/).filter(Boolean)
+    const score = record => {
+        if (!tokens.length) return 1
+        const names = [record.name, ...(record.aliases || []), record.route].join(' ').toLowerCase()
+        const details = [record.description, record.usage, record.category].join(' ').toLowerCase()
+        let total = 0
+        for (const token of tokens) {
+            const variants = [token]
+            if (token.length > 4 && token.endsWith('s')) variants.push(token.slice(0, -1))
+            if (token === 'movies' || token === 'films') variants.push('movie', 'film')
+            if (token === 'songs') variants.push('song', 'music')
+            if (variants.some(value => names.includes(value))) total += 10
+            else if (variants.some(value => details.includes(value))) total += 3
+        }
+        return total
+    }
+    const matches = records.map(record => ({ record, score: score(record) }))
+        .filter(item => item.score > 0)
+        .sort((a, b) => b.score - a.score || a.record.name.localeCompare(b.record.name))
+    return { success: true, query: needle, totalMatches: matches.length,
+        commands: matches.slice(0, maxResults).map(({ record }) => record) }
+}
+
+module.exports = { handleMessage, handleGroupEvents, handleReaction, handleAntiDelete, handleAntiEdit, runCommand, findCommands, getRegistryCollisions, getRegistryShadowed }

@@ -9,9 +9,14 @@ const fs = require('fs')
 const path = require('path')
 
 const BERAHOST_API = 'https://kingvon-bot-hosting.replit.app/api'
-const BERAHOST_KEY = process.env.BERAHOST_API_KEY || ''
-const APISKEITH = 'https://apiskeith.top'
-const GIFTED_API = 'https://api.giftedtech.co.ke'
+const getBeraHostKey = () => global.db?.data?.settings?.bhApiKey || process.env.BH_API_KEY || process.env.BERAHOST_API_KEY || ''
+const APISKEITH = ''
+const GIFTED_API = ''
+const LEGACY_DISABLED = new Set([
+    'bible', 'verse', 'tempmail', 'inbox', 'tempinbox', 'readmail', 'delmail', 'deltempmail',
+    'glowingtext', 'neontext', 'glitchtext', 'gradienttext', 'galaxytext', 'luxurytext',
+    'logomaker', 'cartoonstyle', 'advancedglow', 'livescore', 'scores', 'sportnews'
+])
 
 // ─────────────────────────────────────────────
 // Helper
@@ -37,6 +42,10 @@ const diceGames = {}
 // Main handler
 // ─────────────────────────────────────────────
 const handle = async (m, { conn, text, reply, prefix, command, isOwner, sender, chat, isGroup }) => {
+
+    if (LEGACY_DISABLED.has(command)) {
+        return reply('❌ This feature is temporarily disabled because no verified Xcasper endpoint is available for it.')
+    }
 
     // ── BIBLE ─────────────────────────────────
     if (command === 'bible' || command === 'verse') {
@@ -361,7 +370,8 @@ const handle = async (m, { conn, text, reply, prefix, command, isOwner, sender, 
     // ── BERAHOST DEPLOY ───────────────────────
     if (command === 'berahost' || command === 'deploy' || command === 'bhdeploy') {
         if (!isOwner) return reply('⛔ Owner only.')
-        if (!BERAHOST_KEY) return reply('❌ BERAHOST_API_KEY not set. Add it to your environment secrets.')
+        const BERAHOST_KEY = getBeraHostKey()
+        if (!BERAHOST_KEY) return reply('❌ BeraHost API key not set. Use `.setbhkey <key>` or configure BERAHOST_API_KEY.')
 
         // Subcommands
         const args = (text || '').trim().split(/\s+/)
@@ -373,8 +383,6 @@ const handle = async (m, { conn, text, reply, prefix, command, isOwner, sender, 
                 `┃ Commands:\n` +
                 `┃❍ ${prefix}berahost bots — List your bots\n` +
                 `┃❍ ${prefix}berahost deploy <botId> <session> — Deploy a bot\n` +
-                `┃❍ ${prefix}berahost balance — Check your coins\n` +
-                `┃❍ ${prefix}berahost daily — Claim daily coins\n` +
                 `┃❍ ${prefix}berahost plans — View hosting plans\n` +
                 `╰══════════════════⊷`
             )
@@ -465,39 +473,6 @@ const handle = async (m, { conn, text, reply, prefix, command, isOwner, sender, 
                 await react(conn, m, '❌')
                 const msg = e.response?.data?.message || e.message
                 return reply(`❌ Deploy failed: ${msg}`)
-            }
-        }
-
-        if (sub === 'balance') {
-            await react(conn, m, '💰')
-            try {
-                const res = await axios.get(`${BERAHOST_API}/coins/balance`, {
-                    headers: { 'x-api-key': BERAHOST_KEY },
-                    timeout: 10000
-                })
-                const d = res.data
-                await react(conn, m, '✅')
-                return reply(`╭══〘 *💰 BERAHOST BALANCE* 〙═⊷\n┃❍ *Coins:* ${d.balance || d.coins || '0'}\n╰══════════════════⊷`)
-            } catch (e) {
-                await react(conn, m, '❌')
-                return reply(`❌ Balance check failed: ${e.message}`)
-            }
-        }
-
-        if (sub === 'daily') {
-            await react(conn, m, '🎁')
-            try {
-                const res = await axios.post(`${BERAHOST_API}/coins/daily-claim`, {}, {
-                    headers: { 'x-api-key': BERAHOST_KEY, 'Content-Type': 'application/json' },
-                    timeout: 10000
-                })
-                const d = res.data
-                await react(conn, m, '✅')
-                return reply(`╭══〘 *🎁 DAILY COINS* 〙═⊷\n┃❍ *Claimed:* ${d.coins || d.amount || '?'} coins\n┃❍ *${d.message || 'See you tomorrow!'}*\n╰══════════════════⊷`)
-            } catch (e) {
-                await react(conn, m, '❌')
-                const msg = e.response?.data?.message || e.message
-                return reply(`❌ Daily claim failed: ${msg}`)
             }
         }
 
