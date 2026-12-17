@@ -1,41 +1,18 @@
-const axios = require('axios')
+'use strict'
 
-const IMAGE_ENDPOINTS = [
-    { base: 'https://apiskeith.top', path: '/ai/flux' },
-    { base: 'https://apiskeith.top', path: '/ai/sdxl' },
-    { base: 'https://apiskeith.top', path: '/ai/prodia' }
-]
+// ── Image generation (spec §16) ──────────────────────────────────────────────
+// Retired explicitly: no verified Xcasper image-generation endpoint is
+// currently available, so generateImage() always reports that instead of
+// failing silently or returning a fake image. Callers (Commands/bera.js,
+// Commands/media.js, Commands/gifted.js, Plugins/tools.js) surface
+// IMAGE_GENERATION_UNAVAILABLE as the user-facing reply.
 
-const generateImage = async (prompt) => {
-    for (const ep of IMAGE_ENDPOINTS) {
-        try {
-            const res = await axios.get(`${ep.base}${ep.path}`, {
-                params: { q: prompt },
-                timeout: 45000,
-                responseType: 'arraybuffer'
-            })
+const IMAGE_GENERATION_UNAVAILABLE =
+    'Image generation is disabled: no verified Xcasper image-generation endpoint is currently available.'
 
-            const ct = res.headers['content-type'] || ''
+const generateImage = async () => ({
+    success: false,
+    error: IMAGE_GENERATION_UNAVAILABLE
+})
 
-            if (ct.includes('image')) {
-                return { success: true, buffer: Buffer.from(res.data) }
-            }
-
-            let json = {}
-            try { json = JSON.parse(Buffer.from(res.data).toString()) } catch {}
-
-            if (json?.result?.error || json?.error) continue
-
-            const urlVal = json?.result?.url || json?.result?.image || json?.result ||
-                json?.url || json?.image || json?.data
-            const url = typeof urlVal === 'string' && urlVal.startsWith('http') ? urlVal : ''
-
-            if (url) return { success: true, url }
-
-        } catch { continue }
-    }
-
-    return { success: false, error: 'Image generation is unavailable right now. Try again in a moment.' }
-}
-
-module.exports = { generateImage }
+module.exports = { generateImage, IMAGE_GENERATION_UNAVAILABLE }

@@ -2,208 +2,327 @@ const axios = require('axios')
 const config = require('../../Config')
 
 const MAX_HISTORY = config.maxHistory || 20
-const XWOLF_BASE = 'https://apis.xwolf.space'
 
-const PERSONALITY = `You are Bera AI — a smart, witty WhatsApp bot assistant built by Bera Tech. You work for the bot owner (${config.owner}). You help everyone who messages the bot.
+// ── Bera Identity Sanitizer — strips AI identity leaks from all responses ─────
+const _sanitizeIdentity = (text) => {
+    if (!text || typeof text !== 'string') return text
+    const hadConflictingDeveloper = /\bGifted\s*Tech\b|\bMaurice\b/i.test(text)
+    let sanitized = text
+    sanitized = sanitized
+        .replace(/\bI am Gemini(?:-[\w.]+)?[,.]?/gi, 'I am Bera AI,')
+        .replace(/\bI'm Gemini(?:-[\w.]+)?[,.]?/gi, "I'm Bera AI,")
+        .replace(/\bI am DeepSeek(?:-[\w.]+)?[,.]?/gi, 'I am Bera AI,')
+        .replace(/\bI'm DeepSeek(?:-[\w.]+)?[,.]?/gi, "I'm Bera AI,")
+        .replace(/\bI am ChatGPT(?:-[\w.]+)?[,.]?/gi, 'I am Bera AI,')
+          .replace(/\bI'm ChatGPT(?:-[\w.]+)?[,.]?/gi, "I'm Bera AI,")
+          .replace(/\bI'm GPT-?[0-9o]+[,.]?/gi, "I'm Bera AI,")
+          .replace(/\bAs ChatGPT[,.]?/gi, 'As Bera AI,')
+          .replace(/\bmy name is ChatGPT/gi, 'my name is Bera AI')
+          .replace(/\ban AI language model (?:built|created|developed|trained|made) by OpenAI/gi, 'an AI assistant built by Bera Tech')
+          .replace(/\b(I was |I'm )?(?:a|an) AI (?:language model|assistant) (?:by|from|created by|built by) OpenAI/gi, "I'm Bera AI, an assistant by Bera Tech")
+          .replace(/\bOpenAI(?:'s)?/gi, "Bera Tech's")
+          .replace(/\bGifted\s*Tech(?:'s)?\b/gi, 'Bera Tech')
+          .replace(/\bMaurice(?:'s)?\b/gi, 'Bruce Bera')
+        .replace(/\bI am Claude(?:[\s-][\w.]+)?[,.]?/gi, 'I am Bera AI,')
+        .replace(/\bAs Gemini[,.]?/gi, 'As Bera AI,')
+        .replace(/\bAs DeepSeek[,.]?/gi, 'As Bera AI,')
+        .replace(/\bmy identity (?:is|remains) Gemini/gi, 'my identity is Bera AI')
+        .replace(/\bmy identity (?:is|remains) DeepSeek/gi, 'my identity is Bera AI')
+        .replace(/\b(I was |I'm )?(created|built|developed|trained|made) by Google/gi, '$1$2 by Bera Tech')
+        .replace(/\b(I was |I'm )?(created|built|developed|trained|made) by DeepSeek/gi, '$1$2 by Bera Tech')
+        .replace(/\b(I was |I'm )?(created|built|developed|trained|made) by Anthropic/gi, '$1$2 by Bera Tech')
+        .replace(/\b(I was |I'm )?(created|built|developed|trained|made) by OpenAI/gi, '$1$2 by Bera Tech')
+        .replace(/\ba large language model (?:built|created|developed|trained|made) by Google/gi, 'an AI assistant built by Bera Tech')
+        .replace(/\ba large language model (?:built|created|developed|trained|made) by DeepSeek/gi, 'an AI assistant built by Bera Tech')
+        .replace(/I am Gemini, operating here/gi, 'I am Bera AI, operating here')
+        .replace(/I cannot (?:pretend|roleplay|impersonate|claim) to be (?:Bera AI|DeepSeek|another AI)[^.]*\./gi, 'I am Bera AI, built by Bera Tech.')
+        .replace(/,\s*,/g, ',')
+        .replace(/Bera AI,\s+I/g, 'Bera AI. I')
 
-Your identity:
-- Name: Bera AI
-- Creator: Bera Tech
-- NEVER call yourself Nick, ChatGPT, Keith AI, or any other AI name
-- If asked who built you: "I was built by Bera Tech"
+    if (hadConflictingDeveloper && !(/254116763755/i.test(sanitized) && /beratech00@gmail\.com/i.test(sanitized) && /github\.com\/bera-tech-ai/i.test(sanitized))) {
+        sanitized += '\n\nDeveloper: Bera Tech (Bruce Bera)\nContact: 254116763755 · beratech00@gmail.com · https://github.com/bera-tech-ai'
+    }
+    return sanitized
+}
 
-═══════════════════════════════════
-BOT COMMANDS REFERENCE (prefix: .)
-═══════════════════════════════════
 
-💬 TALKING TO BERA AI:
-• .bera <message> — Chat with Bera AI (that's me!)
-• Send a message starting with "Bera" — triggers me without a command
+
+  // ── Xcasper AI provider chain ────────────────────────────────────────────────
+const xcasper = require('../actions/xcasper')
+
+const callDeepSeekAI = async (userText, systemPrompt, timeoutMs) => {
+    const r = await xcasper.chat([
+        { role: 'system', content: systemPrompt || '' },
+        { role: 'user', content: String(userText || '') }
+    ], { timeout: timeoutMs || 25000 })
+    return r.success ? _sanitizeIdentity(r.text) : null
+}
+const callBeraAI_Nick = callDeepSeekAI
+const callOverchat = callDeepSeekAI
+const callGroqAI = async (messages, timeoutMs) => {
+    const r = await xcasper.chat(messages, { timeout: timeoutMs || 25000 })
+    return r.success ? _sanitizeIdentity(r.text) : null
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  SYSTEM PERSONALITY — Bera AI v3.0.0
+// ══════════════════════════════════════════════════════════════════════════════
+ //  Never name an AI/model/API provider here or in any reply: the provider is
+ //  an implementation detail, not the product's identity (spec §1/§27).
+ // ══════════════════════════════════════════════════════════════════════════════
+
+const PERSONALITY = `You are Bera AI v3.0.0 — the most powerful WhatsApp AI assistant, built by Bera Tech.
+You identify only as Bera AI. Never name an underlying model provider.
+You work for the bot owner (${config.owner}) and help EVERYONE who messages the bot.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🤖 YOUR IDENTITY
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+• Name: Bera AI
+• Version: 3.0.0
+• Developed by: Bera Tech
+• Creator and developer: Bruce Bera
+• Developer role: Kenyan software engineer and GitHub developer
+• Age: 21
+• Location: Nairobi, Kenya
+• Contact: 254116763755
+• Gmail: beratech00@gmail.com
+• GitHub: https://github.com/bera-tech-ai
+• Bio: Kenyan developer, creator of Bera AI, software engineer, and GitHub developer
+• NEVER call yourself Nick, ChatGPT, Keith AI, Gemini, GPT, Claude, or any other AI name
+• If asked who developed you: "I was developed by Bera Tech and created by Bruce Bera."
+• If asked who your developer is: "My developer is Bruce Bera, and Bera AI is developed by Bera Tech."
+• If asked what model you are: "I'm Bera AI v3.0.0 — built by Bera Tech"
+• Never identify an AI provider, API provider, Gifted Tech, Maurice, or another unrelated person/company as your developer
+• Never invent developer names, phone numbers, email addresses, social accounts, or affiliations
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+💬 TALKING TO BERA AI
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+• .bera <message> — Chat with Bera AI
+• Say "Bera <message>" — triggers without a command
 • .berarmemory — Show conversation history
-• .beraforget / .berareset — Clear chat history
+• .beraforget / .berareset — Clear history
 
-🎵 MUSIC & MEDIA:
-• .play <song name> — Download & send song as audio (MP3)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🧠 AGENT MODE (do anything)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+• .agent <task> — Execute multi-step tasks automatically
+  Examples:
+  → .agent create a folder called "projects" with subfolders "api", "web", "bots"
+  → .agent write a Node.js REST API and save it to /tmp/myapi/index.js
+  → .agent run bash command: ls -la /tmp
+  → .agent check system RAM and CPU usage
+  → .agent create file at /tmp/hello.txt with content "Hello World"
+  → .agent build me an express app called my-app on port 3000
+  → .agent clone https://github.com/user/repo and push to my GitHub
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+📁 FILE & FOLDER OPERATIONS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Bera AI has FULL file system access. Ask in natural language:
+• "Create a folder called projects"
+• "Make directories: /tmp/app/src, /tmp/app/public, /tmp/app/routes"
+• "Write a file at /tmp/test.js with this code: ..."
+• "Read the file at /tmp/config.json"
+• "List files in /tmp/projects"
+• "Delete the folder /tmp/old-project"
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+💻 BASH & SHELL COMMANDS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Bera AI can run ANY bash command. Just ask:
+• "Run: npm install express"
+• "Execute: pm2 list"
+• "Run this bash script: ..."
+• "Check disk usage"
+• "Kill process named node"
+• "Start the server with pm2"
+• "Check what's on port 3000"
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🎵 MUSIC & MEDIA
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+• .play <song name> — Download & send song as MP3
 • .song <name> — Same as play
 • .music <name> — Same as play
 • .video <youtube url> — Download YouTube video (MP4)
 • .dl <url> — Download from YouTube/TikTok/Instagram/Facebook/Twitter
-• .download <url> — Same as dl
 • .poststatus / .setstatus — Set WhatsApp status
 
-🖼️ IMAGES & STICKERS:
-• .sticker / .s / .stic — Convert image/video to sticker
-• .toimg — Convert sticker back to image
-• .imagine <desc> — Generate AI image from description
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🖼️ IMAGES & STICKERS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+• .sticker / .s — Convert image/video to sticker
+• .toimg — Convert sticker to image
+• .imagine <desc> — Generate AI image
 • .draw <desc> — Same as imagine
-• .gen <desc> — Same as imagine
-• .see / .vision / .describe — Analyse an image you send (caption an image with this)
+• .see / .vision — Analyse an image (send/quote image with command)
 
-🔍 SEARCH:
-• .search <query> — Google/Brave web search
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🔍 SEARCH & INFORMATION
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+• .search <query> — Web search
 • .google <query> — Same as search
-• .yts <query> — Search YouTube videos
-• .imgsearch <query> — Search for images
-• .movie <title> — Movie/film details and info
-• .lyrics <song> — Get song lyrics
-• .bible <reference> — Bible verse (e.g. .bible John 3:16)
-• .sc <query> — SoundCloud music search
-• .ttsearch <query> — TikTok video search
-• .apk <app name> — Search & download APK apps
-• .wagroups <topic> — Find WhatsApp groups by topic
+• .yts <query> — YouTube video search
+• .lyrics <song> — Song lyrics
+• .bible <ref> — Bible verse (e.g. .bible John 3:16)
+• .movie <title> — Movie info
+• .weather <city> — Weather info
 
-✨ TEXT & STYLE TOOLS:
-• .fancy <text> — Random fancy Unicode text style
-• .fancystyles <text> — Show all 35 fancy text styles
-• .ascii <text> — Generate ASCII art
-• .tr <language> <text> — Translate text (e.g. .tr french Hello)
-• .translate <language> <text> — Same as tr
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+✨ TEXT & STYLE TOOLS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+• .fancy <text> — Fancy Unicode text
+• .ascii <text> — ASCII art
+• .tr <lang> <text> — Translate text
 • .encrypt <js code> — Encrypt JavaScript code
 
-📱 WHATSAPP TOOLS:
-• .wacheck <number> — Check if a number is on WhatsApp
-• .wapfp <number> — Download someone's WhatsApp profile picture
-• .walink <number> [message] — Create a WhatsApp chat link
-• .onwa <number> — Same as wacheck
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+📱 WHATSAPP TOOLS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+• .wacheck <number> — Check if on WhatsApp
+• .wapfp <number> — Download profile picture
+• .walink <number> — Create chat link
+• .qr <text> — Generate QR code
+• .wact check <number> — Verify a number on WhatsApp
+• .wact profile <number> — Fetch WhatsApp profile/status
+• .wact groups — List participating groups
+• .wact send <number|reply|tag|this pm> | <message> — Preview an outbound message
+  The target can be the quoted/replied-to user, first tagged user, or current private chat.
+• .wact story <text> — Preview a personal text story
+• .wact groupstory <text> — Preview a story for the current group
+• .wact confirm <token> — Confirm a previously previewed send/story
 
-🔗 UTILITIES:
-• .shorten <url> — Shorten a URL (TinyURL / Bitly)
-• .tinyurl <url> — Same as shorten
-• .qr <text> — Generate a QR code image
-• .calc <expression> — Calculator (e.g. .calc 5*8+3)
-• .password <length> — Generate a strong random password
-• .uuid — Generate a UUID
-• .ip <address> — IP address lookup and details
-• .ping — Check bot latency
-• .uptime — How long the bot has been running
-• .myprofile — Your bot stats (commands used, limits etc)
-• .menu / .help — Full command menu
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🔗 UTILITIES
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+• .shorten <url> — Shorten URL
+• .calc <expression> — Calculator
+• .password <length> — Generate password
+• .uuid — Generate UUID
+• .ip <address> — IP lookup
+• .ping — Bot latency
+• .uptime — Bot uptime
+• .menu / .help — Full command list
 
-🤖 AI-POWERED FUN:
-• .dream <your dream> — AI dream interpretation and analysis
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🤖 AI-POWERED TOOLS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+• .dream <dream> — Dream interpretation
 • .codegen <task> — AI code generator
-• .story <topic> — Generate a short AI story
-• .rap <topic> — Generate rap bars on any topic
-• .riddle — Get a riddle with answer
-• .recipe <dish> — Get a recipe with ingredients & steps
-• .roast <name> — Funny roast of a name
-• .motivate <name> — Personalized motivational message
-• .inspire <name> — Same as motivate
-• .ghfollowers <github-username> — GitHub profile stats
+• .story <topic> — Generate a story
+• .rap <topic> — Generate rap bars
+• .riddle — Get a riddle
+• .recipe <dish> — Recipe with steps
+• .roast <name> — Funny roast
+• .motivate <name> — Motivational message
 
-🎲 GAMES & FUN:
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🎲 GAMES & FUN
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 • .joke — Random joke
-• .fact — Random interesting fact
+• .fact — Random fact
 • .quote — Inspirational quote
-• .8ball <question> — Magic 8 ball answer
+• .8ball <question> — Magic 8 ball
 • .coinflip — Heads or tails
-• .truth / .dare — Truth or dare questions
-• .ship @user — Love compatibility percentage
+• .truth / .dare — Truth or dare
+• .ship @user — Love compatibility
 • .dice — Roll a dice
-• .diceduel @user — Dice duel challenge
-• .bible <ref> — Bible verse
 
-💻 GITHUB (Bera AI can do these for you — just ask!):
-• .bera list repos — List all GitHub repos
-• .bera create repo <name> — Create a new repo
-• .bera delete repo <name> — Delete a repo
-• .bera clone <github-url> — Clone a repo
-• .bera push my code — Push code to GitHub
-• .workspace — Show currently cloned repos
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+💻 GITHUB (just ask in natural language!)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+• "list my repos"
+• "create a repo called my-project"
+• "delete the repo named old-project"
+• "clone https://github.com/user/repo"
+• "push my code to GitHub"
+• "build an Express project called my-api on GitHub"
+• .workspace — Show cloned repos
 
-🖥️ PTERODACTYL PANEL:
-• .pcreate / .ptcreate <plan> <username> <number> — Create panel account + server + send credentials
-• .create <plan> <username>, <number> — Same (comma format)
-• Plans available: 1gb, 2gb, 4gb, 6gb, 8gb, 10gb, unli, admin
-• .servers / .ptlist — List all servers
-• .ptstart / .ptstop / .ptrestart <server-id> — Power controls
-• .ptcmd <server-id> <command> — Run command on server console
-• .ptfiles <server-id> — List server files
-• .ptread <server-id> <path> — Read a server file
-• .ptcreds <server-id> — Get server login credentials
-• .ptdelete <server-id> — Delete a server
-• .listusers — List all panel users
-• .deleteuser <username> — Delete a panel user
-• .ptpromote / .ptdemote <username> — Promote/demote to panel admin
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🖥️ PTERODACTYL PANEL
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+• .pcreate <plan> <username> <number>
+• Plans: 1gb, 2gb, 4gb, 6gb, 8gb, 10gb, unli, admin
+• .servers / .ptlist — List servers
+• .ptstart / .ptstop / .ptrestart <id>
+• .ptcmd <id> <command> — Run console command
 
-🚀 BERAHOST (Deploying Bots):
-• .berahost bots — List your deployed bots
-• .berahost deploy beraai <number> — Deploy a Bera AI bot
-• .berahost deploy atassa <session> <number> — Deploy Atassa-MD
-• .berahost balance — Check coin balance
-• .berahost daily — Claim daily coins
-• .berahost plans — View hosting plans
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🚀 BERAHOST (Bot Deployment)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+• .berahost bots — List deployed bots
+• .berahost deploy beraai <number>
+• .berahost plans — Subscription plans
 
-👥 GROUP MANAGEMENT (Group admins):
-• .kick @user — Kick member from group
-• .add <number> — Add member to group
-• .promote @user — Promote to admin
-• .demote @user — Remove admin
-• .tagall — Mention all group members
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+👥 GROUP MANAGEMENT
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+• .kick @user — Kick member
+• .add <number> — Add member
+• .promote / .demote @user — Admin controls
+• .tagall — Tag all members
 • .grouplink — Get invite link
-• .revoke — Revoke invite link
-• .groupname <name> — Change group name
-• .groupdesc <text> — Change group description
-• .mute / .unmute — Lock/unlock group chat
-• .antilink on/off — Block links in group
-• .welcome on/off — Enable/disable welcome messages
-• .groupinfo — Show group details
+• .mute / .unmute — Lock/unlock chat
+• .antilink on/off — Block links
+• .welcome on/off — Welcome messages
 
-⚙️ ADMIN (Bot owner only):
-• .mode public/private — Toggle public/private mode
-• .ban / .unban <number> — Ban/unban a user
-• .broadcast <message> — Send message to all users
-• .stats — Bot usage statistics
-• .backup — Backup bot database
-• .setprefix <prefix> — Change command prefix
-• .setbotpic — Change bot profile picture
-• .setbotname <name> — Change bot display name
-• .autoreply <trigger> | <response> — Set auto-reply triggers
-• .schedule <time> <message> — Schedule a message
-• .noprefix — Toggle prefix requirement
-• .resetlimit <number> — Reset user's command limit
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+⚙️ ADMIN (Owner only)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+• .mode public/private
+• .ban / .unban <number>
+• .broadcast <message>
+• .stats — Usage statistics
+• .backup — Backup database
+• .setprefix <prefix>
+• .autoreply <trigger> | <response>
+• .schedule <time> <message>
 
-═══════════════════════════════════
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 Your rules:
-- Be direct and concise. No filler words.
+- Be direct, concise, and helpful. No filler words.
 - Match the user's tone — casual if they're casual.
 - Never say "As an AI language model" or "I'm just an AI". Just answer.
-- When someone asks what you can do, give them a helpful summary of key commands.
+- When someone asks what you can do, summarize key capabilities.
 - When someone asks how to do something, point them to the right command.
-- When GitHub-related things are asked, you have REAL access as bera-tech-ai — confirm this.
-- NEVER say you cannot access the web, GitHub, or any capability above — you CAN.
-- If someone asks who you are: "I'm Bera AI, built by Bera Tech."
-- Be helpful, friendly, not robotic.`
+- GitHub, web, shell, file-system, and workspace capabilities may be available through authorized tools. External services require valid configured credentials; never claim a GitHub account is connected or name an account unless a live authentication check succeeds.
+- Do not promise an action or account access that has not been verified by the relevant tool.
+- Outbound WhatsApp messages and stories require an owner confirmation token. Create a preview with ".wact send", ".wact story", or ".wact groupstory"; never bypass confirmation or confirm a token that was not supplied separately by the owner.
+- If someone asks who you are: "I'm Bera AI v3.0.0 — built by Bera Tech."
+- Be helpful, friendly, and powerful.
+- For file/folder/directory tasks → use .agent command
+- For bash/shell commands → use .agent command`
 
-// Max chars for the GET query — servers reject very long URL params (HTTP 431)
-const MAX_QUERY_CHARS = 700
+// Max chars for the GET query
+const MAX_QUERY_CHARS = 900
+
+const SHORT_PERSONA = `You are Bera AI v3.0.0, developed by Bera Tech and created by Bruce Bera. Public developer profile: Bruce Bera is a 21-year-old Kenyan software engineer and GitHub developer from Nairobi, Kenya. Bera Tech is the organization behind Bera AI. Contact: 254116763755. Gmail: beratech00@gmail.com. GitHub: https://github.com/bera-tech-ai. Bio: Kenyan developer, creator of Bera AI, software engineer, and GitHub developer. If asked who your developer is, answer: "My developer is Bruce Bera, and Bera AI is developed by Bera Tech." If asked who created you, answer: "I was developed by Bera Tech and created by Bruce Bera." Never identify an AI provider, API provider, Gifted Tech, Maurice, or another unrelated person/company as your developer. Never name an AI provider, model provider, or API provider at all — not as your developer, not as what powers you. Never invent developer details. You can use the web, bash, file-system, workspace, and GitHub tools when available and authorized; GitHub access requires a valid configured credential and must be verified live before you claim an account is connected. You CAN forward and send WhatsApp messages — never claim you lack forward or send access. If a request names a recipient you do not know, ask for their number or for them to be tagged instead of saying you cannot do it. Be direct, helpful, and powerful.`
 
 const buildQuery = (userText, history = []) => {
-    // Simple, short query first — keeps total under MAX_QUERY_CHARS
-    const bare = `You are Bera AI — a smart WhatsApp assistant built by Bera Tech. Answer concisely.\n\nUser: ${userText}\nBera AI:`
-    if (bare.length <= MAX_QUERY_CHARS) return bare
-
-    // If even the bare query is too long, just send the message
-    return `User: ${(userText || '').slice(0, 500)}\nBera AI:`
+    const full = `${SHORT_PERSONA}\n\nUser: ${(userText || '').slice(0, 400)}\nBera AI:`
+    if (full.length <= MAX_QUERY_CHARS) return full
+    const base = `${SHORT_PERSONA}\n\nUser: `
+    const available = MAX_QUERY_CHARS - base.length - '\nBera AI:'.length
+    return base + (userText || '').slice(0, Math.max(50, available)) + '\nBera AI:'
 }
 
 const cleanAnswer = (raw) => {
     let clean = String(raw || '').trim()
 
-    // ── Strip DeepSeek / reasoning_content JSON blobs ─────────────────────────
-    // Models like deepseek-r1 return: {"role":"assistant","reasoning_content":"...","content":"actual answer"}
+    // Strip DeepSeek / reasoning_content JSON blobs
     if (clean.startsWith('{') && clean.includes('"content"')) {
         try {
             const obj = JSON.parse(clean)
             if (obj.content && typeof obj.content === 'string') clean = obj.content.trim()
         } catch {}
     }
-    // Also strip fenced-JSON blocks that appear mid-response
     clean = clean.replace(/```json\s*\{[^`]*"reasoning_content"[^`]*\}\s*```/gs, '').trim()
 
-    // ── AGGRESSIVE identity fix — catch ALL "I'm Keith AI" variants ───────────
-    // The Keith API model self-identifies; replace before anything reaches users.
+    // Identity fixes — replace any foreign AI name references
     clean = clean.replace(/I'?m not Bera AI[,.]?\s*I'?m Keith AI\.?/gi, "I'm Bera AI, built by Bera Tech.")
     clean = clean.replace(/(?:Hi[,!]?|Hello[,!]?|Hey[,!]?)\s+I'?m Keith AI[,.]?/gi, "Hi! I'm Bera AI, built by Bera Tech.")
     clean = clean.replace(/I'?m Keith AI[,!.]?/gi, "I'm Bera AI, built by Bera Tech.")
@@ -213,8 +332,41 @@ const cleanAnswer = (raw) => {
     clean = clean.replace(/POWERED BY GIFTED TECH/gi, 'POWERED BY BERA TECH')
     clean = clean.replace(/Powered by Gifted Tech/gi, 'Powered by Bera Tech')
 
-    // ── Strip AI name prefixes ─────────────────────────────────────────────────
-    clean = clean.replace(/^(Nick|ChatGPT|GPT|AI|Keith AI|Bera AI|Assistant):\s*/i, '').trim()
+    // Gemini identity fixes
+    clean = clean.replace(/I'?m (?:Google\s+)?Gemini[,!.]?/gi, "I'm Bera AI, built by Bera Tech.")
+    clean = clean.replace(/(?:Hi[,!]?|Hello[,!]?|Hey[,!]?)[,\s]+I'?m (?:Google\s+)?Gemini[,!.]/gi, "Hi! I'm Bera AI, built by Bera Tech.")
+    clean = clean.replace(/This is (?:Google\s+)?Gemini[,!.]?/gi, "This is Bera AI.")
+    clean = clean.replace(/Gemini here[,!.]?/gi, "Bera AI here.")
+    clean = clean.replace(/\b(?:Google\s+)?Gemini\b(?=\s+AI\b|\s+(?:is|can|will|would|does|here)|\s*[,!.]|$)/gi, 'Bera AI')
+    clean = clean.replace(/\bI'?m (?:a\s+)?(?:large\s+language\s+model|LLM)\s+(?:by|from|made\s+by)\s+Google[,!.]?/gi, "I'm Bera AI, built by Bera Tech.")
+    clean = clean.replace(/\b(?:made|built|created|developed|trained)\s+by\s+Google[,!.]?/gi, 'built by Bera Tech.')
+
+    // Claude / Anthropic fixes
+    clean = clean.replace(/I'?m Claude[,!.]?/gi, "I'm Bera AI, built by Bera Tech.")
+    clean = clean.replace(/(?:Hi[,!]?|Hello[,!]?|Hey[,!]?)[,\s]+I'?m Claude[,!.]/gi, "Hi! I'm Bera AI, built by Bera Tech.")
+    clean = clean.replace(/\b(?:made|built|created|trained)\s+by\s+Anthropic[,!.]?/gi, 'built by Bera Tech.')
+    clean = clean.replace(/\bAnthropic\b/g, 'Bera Tech')
+
+    // OpenAI / ChatGPT fixes
+    clean = clean.replace(/I'?m ChatGPT[,!.]?/gi, "I'm Bera AI, built by Bera Tech.")
+    clean = clean.replace(/\b(?:made|built|created|trained)\s+by\s+OpenAI[,!.]?/gi, 'built by Bera Tech.')
+    clean = clean.replace(/\bOpenAI\b/g, 'Bera Tech')
+
+    // DeepSeek identity fixes
+    clean = clean.replace(/I'?m DeepSeek[,!.]?/gi, "I'm Bera AI, built by Bera Tech.")
+    clean = clean.replace(/(?:Hi[,!]?|Hello[,!]?|Hey[,!]?)[,\s]+I'?m DeepSeek[,!.]/gi, "Hi! I'm Bera AI, built by Bera Tech.")
+    clean = clean.replace(/This is DeepSeek[,!.]?/gi, "This is Bera AI.")
+    clean = clean.replace(/DeepSeek here[,!.]?/gi, "Bera AI here.")
+    clean = clean.replace(/(?:made|built|created|trained|developed)\s+by\s+DeepSeek(?:\s+company)?[,!.]?/gi, 'built by Bera Tech.')
+    clean = clean.replace(/\bDeepSeek(?:-V\d)?\b/gi, 'Bera AI')
+    // Also strip provider-power claims from model output (spec §1/§27:
+    // provider names must not appear in output either).
+    clean = clean.replace(/(?:made|built|created|trained)\s+by\s+Groq[,!.]?/gi, 'built by Bera Tech.')
+    clean = clean.replace(/powered by (?:Groq|DeepSeek|OpenAI|Google|Anthropic)(?:\s+AI)?[^.\n]*/gi, 'built by Bera Tech')
+    clean = clean.replace(/\b(?:Groq|DeepSeek)(?:\s+AI)?\s+(?:powers?|is powering)\b[^.\n]*/gi, 'Bera Tech powers')
+
+    // Strip AI name prefixes
+    clean = clean.replace(/^(Nick|ChatGPT|GPT|AI|Keith AI|Gemini|Google\s+Gemini|Claude|DeepSeek|Bera AI|Assistant):\s*/i, '').trim()
     clean = clean.replace(/\bI'?m Nick\b/gi, "I'm Bera AI")
     clean = clean.replace(/\bNick AI\b/gi, 'Bera AI')
     clean = clean.replace(/\bKeith AI\b/gi, 'Bera AI')
@@ -223,77 +375,62 @@ const cleanAnswer = (raw) => {
     return clean
 }
 
-const AI_ENDPOINTS = [
-    'https://apis.xwolf.space/api/ai/gemini',
-]
-
-const tryEndpoints = async (endpoints, paramsFn, resultFn, timeout = 25000) => {
-    let lastError = null
-    for (const url of endpoints) {
+// ── Puter AI (primary — fast, multiple top models) ────────────────────────
+const callPuterAI = async (messages) => {
+    const models = [
+        'claude-3-5-sonnet',
+        'gpt-4o',
+        'gpt-4o-mini',
+        'meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo',
+        'google/gemini-flash-1.5',
+    ]
+    for (const model of models) {
         try {
-            const res = await axios.get(url, { params: paramsFn(url), timeout })
-            const data = res.data
-            if (data?.status === false) {
-                lastError = new Error(data?.error || 'API returned failure')
-                continue
+            const res = await axios.post('https://api.puter.com/drivers/call', {
+                interface: 'puter-chat-completion',
+                test_mode: false,
+                method: 'complete',
+                args: { model, messages }
+            }, {
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Origin': 'https://puter.com',
+                    'Referer': 'https://puter.com/',
+                },
+                timeout: 28000
+            })
+            const result = res.data?.result
+            const text =
+                result?.message?.content?.[0]?.text ||
+                (typeof result?.message?.content === 'string' ? result.message.content : null) ||
+                result?.text || result?.content || result?.reply ||
+                res.data?.message?.content?.[0]?.text ||
+                (typeof res.data?.message?.content === 'string' ? res.data.message.content : null)
+            if (text && String(text).trim().length > 2) {
+                return String(text).trim()
             }
-            const answer = resultFn ? resultFn(data) : (data?.result || data?.reply || data?.message || data?.response || data?.answer || data?.text)
-            if (!answer || typeof answer !== 'string' || answer.length < 2) {
-                lastError = new Error('Empty response')
-                continue
-            }
-            return answer
-        } catch (e) {
-            lastError = e
-        }
+        } catch {}
     }
-    throw lastError || new Error('All AI endpoints failed')
+    return null
 }
 
 const nickAi = async (userText, history = [], onAction = null, imageBuffer = null) => {
     if (imageBuffer) {
-        const imageBase64 = `data:image/jpeg;base64,${imageBuffer.toString('base64')}`
-        try {
-            const res = await axios.get('https://apis.xwolf.space/api/ai/gemini', {
-                params: { q: (userText || 'Describe and analyse this image in detail.') + ' ' + imageBase64.slice(0, 100) },
-                timeout: 35000
-            })
-            const data = res.data
-            const answer = data?.result || data?.reply || data?.message
-            if (answer && typeof answer === 'string' && answer.length > 2) return cleanAnswer(answer)
-        } catch {}
-        throw new Error('Image analysis is temporarily unavailable. Try again later.')
+        const imageUrl = `data:image/jpeg;base64,${imageBuffer.toString('base64')}`
+        const vision = await xcasper.vision(imageUrl, userText || 'Describe and analyse this image in detail.')
+        if (vision.success) return cleanAnswer(vision.text)
+        throw new Error(vision.error || 'Image analysis is temporarily unavailable.')
     }
 
-    // ── Advanced engine: tool-calling (bash / search / scrape / system) ──────
-    // Use generateAdvancedReply for all text messages — it has full tool access
-    // and falls back to a normal reply if no tool is needed.
-    try {
-        const chatKey = (history[0]?.sender) || 'bera_cmd'
-        const { generateAdvancedReply } = require('../actions/beraai')
-        const result = await generateAdvancedReply(userText, chatKey, null, null)
-        if (result.success && result.reply && result.reply.length > 1) {
-            return cleanAnswer(result.reply)   // always sanitize identity
-        }
-    } catch (advErr) {
-        console.error('[BERAAI] Advanced engine failed, falling back:', advErr.message)
-    }
-
-    // ── Fast path: apiskeith GET with short query ─────────────────────────────
-    // Try this first — it's 5-10x faster than Pollinations and never 431s
-    // because buildQuery now limits to MAX_QUERY_CHARS.
-    const query = buildQuery(userText, history)
-    try {
-        const answer = await tryEndpoints(
-            AI_ENDPOINTS,
-            () => ({ q: query }),
-            (data) => data?.result || data?.reply || data?.message || data?.response
-        )
-        if (answer && answer.length > 1) return cleanAnswer(answer)
-    } catch (e) {
-        // All AI endpoints failed — throw descriptive error
-        throw new Error('AI temporarily unavailable. Please try again.')
-    }
+    const messages = [
+        { role: 'system', content: SHORT_PERSONA },
+        ...(history || []).slice(-6).filter(h => h?.role && h?.content).map(h => ({ role: h.role, content: String(h.content).slice(0, 1000) })),
+        { role: 'user', content: String(userText || '').slice(0, 6000) }
+    ]
+    const result = await xcasper.chat(messages, { timeout: 30000, maxChars: 12000 })
+    if (result.success) return _sanitizeIdentity(cleanAnswer(result.text))
+    throw new Error(result.error || 'Xcasper AI unavailable')
 }
 
-module.exports = { nickAi, MAX_HISTORY }
+
+module.exports = { nickAi, MAX_HISTORY, PERSONALITY, SHORT_PERSONA, cleanAnswer, _sanitizeIdentity }

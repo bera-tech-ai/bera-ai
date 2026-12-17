@@ -1,5 +1,6 @@
 const fs = require('fs')
 const config = require('../Config')
+const { setToggle } = require('../Library/lib/bot-settings')
 
 const HIJACK_DESCS = [
     `😈 This group has been officially acquired by Bera AI — Bera Tech's most dangerous bot. All former admins have been retired. Resistance is futile. 🤖`,
@@ -49,15 +50,20 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
         if (isOwner) return true
         const meta = await getGroupMeta()
         if (!meta) return false
-        // sender may also be in LID or phone form depending on Baileys version
-        const senderNum = (sender || '').split('@')[0]
+        // sender may appear in phone JID, LID, or @s.whatsapp.net form
+        const senderRaw = (sender || '').replace(/:[0-9]+@/, '@')
+        const senderNum = senderRaw.split('@')[0].replace(/[^0-9]/g, '')
         const p = meta.participants.find(p => {
-            if (p.id === sender || p.lid === sender || p.jid === sender) return true
-            const pNum = (p.id || '').split('@')[0]
-            const pLidNum = (p.lid || '').split('@')[0]
-            return senderNum && (pNum === senderNum || pLidNum === senderNum)
+            const pId  = (p.id  || '').replace(/:[0-9]+@/, '@')
+            const pLid = (p.lid || '').replace(/:[0-9]+@/, '@')
+            const pJid = (p.jid || '').replace(/:[0-9]+@/, '@')
+            if (pId === senderRaw || pLid === senderRaw || pJid === senderRaw) return true
+            const pNum = pId.split('@')[0].replace(/[^0-9]/g, '')
+            const pLidNum = pLid.split('@')[0].replace(/[^0-9]/g, '')
+            return senderNum.length > 5 && (pNum === senderNum || pLidNum === senderNum)
         })
-        return p?.admin === 'admin' || p?.admin === 'superadmin'
+        if (!p) return false
+        return p?.admin === 'admin' || p?.admin === 'superadmin' || !!p?.admin
     }
 
     const getTarget = () => {
@@ -75,8 +81,10 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
     const adminOnly = async () => { if (!await senderIsAdmin()) { reply(`⛔ Admins only.`); return true } return false }
     const botAdminOnly = async () => { if (!await botIsAdmin()) { reply(`❌ Make Bera AI an admin first.`); return true } return false }
 
-    // ── UNMUTE / OPEN ────────────────────────────────────────────────────
-    if (['unmute', 'open', 'opengroup', 'unlockgroup', 'unlock'].includes(command)) {
+    // ── UNMUTE ───────────────────────────────────────────────────────────
+    // 'open' is NOT claimed here: it belongs to Plugins/vv.js (view-once
+    // reveal). This handler keeps unmute/opengroup/unlockgroup/unlock.
+    if (['unmute', 'opengroup', 'unlockgroup', 'unlock'].includes(command)) {
         if (groupOnly()) return
         if (await adminOnly()) return
         if (await botAdminOnly()) return
@@ -680,7 +688,7 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
         let val = text?.toLowerCase()
         if (!val || !['on', 'off'].includes(val)) return reply(`Usage: ${prefix}anticall on/off`)
         if (!global.db.data.settings) global.db.data.settings = {}
-        global.db.data.settings.anticall = val === 'on'
+        setToggle(global.db.data, 'antiCall', val === 'on')
         await global.db.write()
         return reply(val === 'on'
             ? '✅ *Anti-Call ON* — All incoming calls will be automatically rejected.'
@@ -688,7 +696,9 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
     }
 
     // ── ANTI-VIEWONCE ─────────────────────────────────────────────────────
-    if (['antiviewonce', 'antiviewonce', 'viewonce', 'antiview', 'unviewonce'].includes(command)) {
+    // 'viewonce' is NOT claimed here: it belongs to Plugins/vv.js (the
+    // reveal command). This toggle keeps antiviewonce/antiview/unviewonce.
+    if (['antiviewonce', 'antiview', 'unviewonce'].includes(command)) {
         if (!isOwner && !isAdmin) return reply('⛔ Admins only.')
         let val = text?.toLowerCase()
         if (!val || !['on', 'off'].includes(val)) return reply(`Usage: ${prefix}antiviewonce on/off`)
@@ -699,6 +709,112 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
         return reply(val === 'on'
             ? '✅ *Anti-ViewOnce ON* — View-once media will be re-sent without restriction.'
             : '❌ *Anti-ViewOnce OFF* — View-once messages are protected.')
+    }
+
+    // ── ANTI-TEXT ─────────────────────────────────────────────────────────
+    if (['antitext', 'antitexton', 'antitextoff'].includes(command)) {
+        if (groupOnly()) return
+        if (await adminOnly()) return
+        let val = text?.toLowerCase()
+        if (command === 'antitexton') val = 'on'
+        if (command === 'antitextoff') val = 'off'
+        if (!val || !['on', 'off'].includes(val)) return reply(`Usage: ${prefix}antitext on/off`)
+        if (!global.db.data.settings) global.db.data.settings = {}
+        global.db.data.settings[`antitext_${chat}`] = val === 'on'
+        await global.db.write()
+        return reply(val === 'on'
+            ? '✅ *Anti-Text ON* — Text messages from non-admins will be deleted instantly.'
+            : '❌ *Anti-Text OFF* — Text messages are allowed.')
+    }
+
+    // ── EXPORT MEMBERS ────────────────────────────────────────────────────
+    if (['exportmembers', 'exportmem', 'memberexport', 'membernumbers'].includes(command)) {
+        if (groupOnly()) return
+        if (await adminOnly()) return
+        await react('⏳')
+        try {
+            const meta = await getGroupMeta()
+            if (!meta) throw new Error('Could not get group info')
+            const members = meta.participants
+            const numbers = members.map(p => '+' + p.id.split('@')[0]).join('\n')
+            await react('✅')
+            return reply(
+                `╭══〘 *📋 MEMBER NUMBERS (${members.length})* 〙═⊷\n` +
+                numbers + '\n' +
+                `╰══════════════════⊷`
+            )
+        } catch(e) { await react('❌'); return reply(`❌ ${e.message}`) }
+    }
+
+    // ── KICK INACTIVE ─────────────────────────────────────────────────────
+    if (['kickinactive', 'kickinact', 'removeinactive'].includes(command)) {
+        if (groupOnly()) return
+        if (!isOwner) return reply(`⛔ Owner only.`)
+        if (await botAdminOnly()) return
+        await react('⏳')
+        try {
+            const meta = await getGroupMeta()
+            const myJids = getBotJids()
+            const ownerJid = `${config.owner}@s.whatsapp.net`
+            // Identify members with no display name (commonly inactive/ghost accounts)
+            const toKick = meta.participants.filter(p =>
+                !p.admin &&
+                !myJids.has(p.id) &&
+                !myJids.has(p.lid) &&
+                p.id !== ownerJid &&
+                !p.name && !p.pushName && !p.verifiedName
+            ).map(p => p.id)
+            if (!toKick.length) return reply(`✅ No clearly inactive members found (all members have display names).`)
+            let removedCount = 0
+            for (let i = 0; i < toKick.length; i += 5) {
+                const batch = toKick.slice(i, i + 5)
+                const res = await conn.groupParticipantsUpdate(chat, batch, 'remove').catch(() => null)
+                if (Array.isArray(res)) {
+                    removedCount += res.filter(x => !x?.status || [200, '200'].includes(x.status)).length
+                }
+                await new Promise(r => setTimeout(r, 1000))
+            }
+            const failedCount = toKick.length - removedCount
+            await react(removedCount ? '✅' : '❌')
+            return reply(`✅ Removed *${removedCount}* inactive member(s) (no display name).${failedCount ? `\n⚠️ ${failedCount} could not be removed.` : ''}`)
+        } catch(e) { await react('❌'); return reply(`❌ ${e.message}`) }
+    }
+
+    // ── LOCK TOPIC (group info editing — admins only) ─────────────────────
+    if (['locktopic', 'lockinfo', 'restricttopic'].includes(command)) {
+        if (groupOnly()) return
+        if (await adminOnly()) return
+        if (await botAdminOnly()) return
+        try {
+            await conn.groupSettingUpdate(chat, 'locked')
+            return reply(`🔒 *Group info locked* — only admins can now edit the group name, icon & description.`)
+        } catch(e) { return reply(`❌ ${e.message}`) }
+    }
+
+    // ── UNLOCK TOPIC (allow all members to edit group info) ───────────────
+    if (['unlocktopic', 'unlockinfo', 'unrestricttopic'].includes(command)) {
+        if (groupOnly()) return
+        if (await adminOnly()) return
+        if (await botAdminOnly()) return
+        try {
+            await conn.groupSettingUpdate(chat, 'unlocked')
+            return reply(`🔓 *Group info unlocked* — all members can now edit the group name, icon & description.`)
+        } catch(e) { return reply(`❌ ${e.message}`) }
+    }
+
+    // ── MENTION (send a targeted mention to a specific user) ─────────────
+    if (['mention', 'tag', 'notify'].includes(command)) {
+        if (groupOnly()) return
+        if (await adminOnly()) return
+        const target = getTarget()
+        if (!target) return reply(`❌ Usage: ${prefix}mention @user <message>`)
+        const mentionText = text.replace(/@\d+/g, '').trim() || 'Hey!'
+        try {
+            await conn.sendMessage(chat, {
+                text: `@${target.split('@')[0]} ${mentionText}`,
+                mentions: [target]
+            }, { quoted: m })
+        } catch(e) { return reply(`❌ ${e.message}`) }
     }
 
     // ── LEAVE GROUP ───────────────────────────────────────────────────────
@@ -721,12 +837,18 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
             const ownerJid = `${config.owner}@s.whatsapp.net`
             const toKick = meta.participants.filter(p => !p.admin && !myJids.has(p.id) && !myJids.has(p.lid) && p.id !== ownerJid).map(p => p.id)
             if (!toKick.length) return reply(`No non-admin members to remove.`)
+            let removedCount = 0
             for (let i = 0; i < toKick.length; i += 5) {
-                await conn.groupParticipantsUpdate(chat, toKick.slice(i, i + 5), 'remove').catch(() => {})
+                const batch = toKick.slice(i, i + 5)
+                const res = await conn.groupParticipantsUpdate(chat, batch, 'remove').catch(() => null)
+                if (Array.isArray(res)) {
+                    removedCount += res.filter(x => !x?.status || [200, '200'].includes(x.status)).length
+                }
                 await new Promise(r => setTimeout(r, 1000))
             }
-            await react('✅')
-            return reply(`✅ Removed ${toKick.length} non-admin members.`)
+            const failedCount = toKick.length - removedCount
+            await react(removedCount ? '✅' : '❌')
+            return reply(`✅ Removed ${removedCount} non-admin members.${failedCount ? `\n⚠️ ${failedCount} could not be removed.` : ''}`)
         } catch (e) { await react('❌'); return reply(`❌ ${e.message}`) }
     }
 
@@ -791,11 +913,64 @@ const handle = async (m, { conn, text, reply, prefix, command, sender, chat, isO
         } catch (e) { results.push(`⚠️ ${e.message}`) }
         return reply(`╭══〘 *🔓 HIJACK REVERSED* 〙═⊷\n${results.map(r => `┃❍ ${r}`).join('\n')}\n╰══════════════════⊷`)
     }
+
+    // ── GCSTATUS — send a WhatsApp group story/status ─────────────────────
+    if (['gcstatus', 'groupstatus', 'gcstat', 'sendgcstatus'].includes(command)) {
+        if (groupOnly()) return
+        if (await adminOnly()) return
+        const { sendGroupStatus } = require('../Library/actions/gcstatus')
+        const q = m.quoted
+        const hasImg = q && /image/.test(q.mimetype || '')
+        const hasVid = q && /video/.test(q.mimetype || '')
+        if (!text && !hasImg && !hasVid) {
+            return reply(
+                `📢 *ɢᴄsᴛᴀᴛᴜs ᴜsᴀɢᴇ*\n\n` +
+                `• ${prefix}gcstatus <text> — post text story to group\n` +
+                `• Quote image + ${prefix}gcstatus [caption] — post image story\n` +
+                `• Quote video + ${prefix}gcstatus [caption] — post video story\n\n` +
+                `_Only works if Bera AI is a group admin_`
+            )
+        }
+        await react('⏳')
+        try {
+            if (hasImg || hasVid) {
+                const buf = await conn.downloadMediaMessage({ key: q.key, message: q.message }).catch(() => null)
+                if (!buf) { await react('❌'); return reply(`❌ Could not download media.`) }
+                await sendGroupStatus(conn, chat, {
+                    [hasImg ? 'image' : 'video']: buf,
+                    caption: text || ''
+                })
+            } else {
+                await sendGroupStatus(conn, chat, { text: text.trim() })
+            }
+            await react('✅')
+            return reply(`✅ Group story posted successfully!`)
+        } catch (e) { await react('❌'); return reply(`❌ gcstatus failed: ${e.message}`) }
+    }
+
+    // ── GCIMGSTATUS — post image status to group from URL ─────────────────
+    if (['gcimgstatus', 'gcstatusimg', 'gcstatusfromurl'].includes(command)) {
+        if (groupOnly()) return
+        if (await adminOnly()) return
+        const { sendGroupStatus } = require('../Library/actions/gcstatus')
+        const url = args[0]
+        if (!url || !url.startsWith('http')) return reply(`Usage: ${prefix}gcimgstatus <image URL> [caption]`)
+        const caption = args.slice(1).join(' ') || ''
+        await react('⏳')
+        try {
+            const axios = require('axios')
+            const imgRes = await axios.get(url, { responseType: 'arraybuffer', timeout: 30000 })
+            const buf = Buffer.from(imgRes.data)
+            await sendGroupStatus(conn, chat, { image: buf, caption })
+            await react('✅')
+            return reply(`✅ Image story posted to group!`)
+        } catch (e) { await react('❌'); return reply(`❌ Failed: ${e.message}`) }
+    }
 }
 
 handle.command = [
-    // Lock/unlock
-    'unmute', 'open', 'opengroup', 'unlockgroup', 'unlock',
+    // Lock/unlock ('open' lives in Plugins/vv.js — view-once reveal)
+    'unmute', 'opengroup', 'unlockgroup', 'unlock',
     'mute', 'close', 'closegroup', 'lockgroup', 'lock',
     // Kick/add
     'kick', 'remove', 'removemember', 'rm', 'add',
@@ -825,7 +1000,8 @@ handle.command = [
     'antidelete', 'antidel',
     'antiedit', 'antiediton', 'antieditoff',
     'anticall', 'blockcall', 'rejectcall', 'nocall',
-    'antiviewonce', 'antiview', 'viewonce', 'unviewonce',
+    'antiviewonce', 'antiview', 'unviewonce',
+    'antitext', 'antitexton', 'antitextoff',
     // Welcome/goodbye
     'welcome', 'setwelcome',
     'setwelcomemsg', 'welcomemessage', 'welcomemsg',
@@ -851,11 +1027,45 @@ handle.command = [
     'acceptall', 'rejectall',
     // Group events
     'setgroupevents', 'groupevents', 'gcevents',
+    // Export members / kick inactive
+    'exportmembers', 'exportmem', 'memberexport', 'membernumbers',
+    'kickinactive', 'kickinact', 'removeinactive',
+    // Lock/unlock topic (group info editing)
+    'locktopic', 'lockinfo', 'restricttopic',
+    'unlocktopic', 'unlockinfo', 'unrestricttopic',
+    // Mention / tag specific user
+    'mention', 'tag', 'notify',
     // Kick all / leave
     'kickall', 'cleargroup', 'removemembers',
     'leave', 'leavegroup', 'left', 'leftgroup',
     // Hijack
     'hijack', 'unhijack',
+    // GC Status (group story)
+    'gcstatus', 'groupstatus', 'gcstat', 'sendgcstatus',
+    'gcimgstatus', 'gcstatusimg', 'gcstatusfromurl',
+    // Delete message
+    'delete', 'del', 'delmsg',
+    // Kill group
+    'killgc', 'destroygroup', 'terminategroup',
+    // Leave group
+    'leave', 'leavegroup', 'left', 'leftgroup',
+    // Bad words management
+    'badwords', 'badword',
+    // Custom welcome/goodbye messages
+    'setwelcomemsg', 'welcomemessage', 'welcomemsg',
+    'setgoodbye', 'goodbyemessage', 'goodbyemsg',
+    // Get group profile pic
+    'getgcpp', 'groupico', 'getgrouppp',
+    // Join request management
+    'listrequests', 'joinrequests', 'pendingrequests',
+    'accept', 'acceptrequest', 'reject', 'rejectrequest',
+    // Restrict/unrestrict group info editing
+    'onlyadmins', 'restrict', 'allusers', 'unrestrict',
+    // Lock/unlock topic (group info editing)
+    'locktopic', 'lockinfo', 'restricttopic',
+    'unlocktopic', 'unlockinfo', 'unrestricttopic',
+    // Mention specific user
+    'mention', 'tag', 'notify',
 ]
 handle.tags = ['group']
 

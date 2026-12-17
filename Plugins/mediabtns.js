@@ -7,6 +7,8 @@
 const axios  = require('axios')
 const { sendBtn, sendList } = require('../Library/actions/btns')
 const { getBtnMode } = require('../Library/actions/btnmode')
+const xcasper = require('../Library/actions/xcasper')
+const { sendAudioMessage } = require('../Library/actions/whatsapp-media')
 
 const handle = {}
 handle.command = [
@@ -29,7 +31,7 @@ handle.help  = [
     'twitter2 <url> — Twitter/X: Video download buttons',
 ]
 
-// Fetch YouTube info via noembed
+// Fetch YouTube info via noembed (still works)
 const ytInfo = async (url) => {
     try {
         const res = await axios.get('https://noembed.com/embed?url=' + encodeURIComponent(url), { timeout: 8000 })
@@ -37,12 +39,12 @@ const ytInfo = async (url) => {
     } catch { return null }
 }
 
-// Format seconds to M:SS
-const fmtDur = (s) => {
-    if (!s) return '?:??'
-    const m = Math.floor(s / 60)
-    const sec = (s % 60).toString().padStart(2, '0')
-    return `${m}:${sec}`
+// Search YouTube through the verified Xcasper endpoint.
+const searchYoutube = async (query) => {
+    try {
+        const results = await xcasper.youtubeSearch(query, 6)
+        return Array.isArray(results) && results.length ? results[0] : null
+    } catch { return null }
 }
 
 handle.all = async (m, { conn, command, args, prefix, reply, sender } = {}) => {
@@ -176,6 +178,7 @@ handle.all = async (m, { conn, command, args, prefix, reply, sender } = {}) => {
             return reply('🐦 *Twitter Download*\n' + prefix + 'twitter ' + url)
         }
     }
+
     // ── .PLAY — Search → auto-download first result as MP3 (no buttons) ────────
     if (['play','music','playaudio','playvideo','playsong','song','findmusic'].includes(command)) {
         if (!text) return reply(
@@ -186,33 +189,39 @@ handle.all = async (m, { conn, command, args, prefix, reply, sender } = {}) => {
         )
         try {
             await conn.sendMessage(chat, { react: { text: '🔍', key: m.key } }).catch(() => {})
-            const sr = await axios.get('https://apiskeith.top/search/yts?q=' + encodeURIComponent(text), { timeout: 10000 })
-            const song = (sr.data?.result || [])[0]
+            
+            // Use Gifted API for YouTube search (fixed)
+            const song = await searchYoutube(text)
             if (!song) return reply('❌ No results found for: *' + text + '*')
-            const songUrl = song.url || ('https://youtu.be/' + song.id)
+            
+            const songUrl = song.url || ('https://youtube.com/watch?v=' + song.videoId)
             const songTitle = song.title || text
+            const songThumb = song.thumbnail || song.image || ''
+            
             await conn.sendMessage(chat, { react: { text: '⏳', key: m.key } }).catch(() => {})
             await reply('🎵 *' + songTitle + '*\n⏳ Downloading...')
+            
             const { downloadAudio } = require('../Library/actions/music')
             const dl = await downloadAudio(songUrl)
-            if (dl.success && (dl.url || dl.audioUrl)) {
-                if (dl.thumbnail) {
-                    await conn.sendMessage(chat, { image: { url: dl.thumbnail }, caption: '🎵 ' + songTitle }).catch(() => {})
+            
+            if (dl.success && (dl.url || dl.audioUrl || Buffer.isBuffer(dl.audioBuffer))) {
+                if (songThumb) {
+                    await conn.sendMessage(chat, { image: { url: songThumb }, caption: '🎵 ' + songTitle }).catch(() => {})
                 }
-                await conn.sendMessage(chat, {
-                    audio:    { url: dl.url || dl.audioUrl },
+                await sendAudioMessage(conn, chat, dl.url || dl.audioUrl || dl.audioBuffer, {
                     mimetype: 'audio/mpeg',
-                    fileName: songTitle + '.mp3'
-                }, { quoted: m })
+                    fileName: songTitle + '.mp3',
+                    quoted: m
+                })
                 await conn.sendMessage(chat, { react: { text: '✅', key: m.key } }).catch(() => {})
             } else {
                 return reply('❌ Download failed. Try:\n*' + prefix + 'tomp3 ' + songUrl + '*')
             }
         } catch (e) {
+            console.error('[PLAY] Error:', e.message)
             return reply('❌ Error: ' + e.message)
         }
     }
-
 }
 
 module.exports = handle

@@ -1,111 +1,55 @@
-const axios = require('axios')
+'use strict'
 
-const toUrl = (v) => {
-    if (typeof v === 'string' && v.startsWith('http')) return v
-    if (Array.isArray(v) && v.length) return toUrl(v[0])
-    if (v && typeof v === 'object') {
-        const inner = v.url || v.play || v.download || v.video || v.src || v.link
-        if (typeof inner === 'string' && inner.startsWith('http')) return inner
-        if (Array.isArray(inner)) return toUrl(inner[0])
-    }
-    return ''
-}
+const xcasper = require('./xcasper')
 
-const detectPlatform = (url) => {
-    if (/tiktok\.com/i.test(url)) return 'tiktok'
-    if (/instagram\.com|instagr\.am/i.test(url)) return 'instagram'
-    if (/twitter\.com|x\.com/i.test(url)) return 'twitter'
-    if (/facebook\.com|fb\.com|fb\.watch/i.test(url)) return 'facebook'
-    if (/youtube\.com|youtu\.be/i.test(url)) return 'youtube'
+const detectPlatform = url => {
+    const value = String(url || '').toLowerCase()
+    if (/tiktok\.com|vm\.tiktok\.com/.test(value)) return 'tiktok'
+    if (/instagram\.com|instagr\.am/.test(value)) return 'instagram'
+    if (/twitter\.com|x\.com/.test(value)) return 'twitter'
+    if (/facebook\.com|fb\.com|fb\.watch|fb\.reel/.test(value)) return 'facebook'
+    if (/youtube\.com|youtu\.be/.test(value)) return 'youtube'
     return 'unknown'
 }
 
-const downloadTikTok = async (url) => {
+const unsupported = platform => ({ success: false, error: `${platform} downloading is disabled because no verified Xcasper endpoint is currently available.` })
+
+const downloadTikTok = async url => {
     try {
-        const r = await axios.get('https://www.tikwm.com/api/', {
-            params: { url, hd: 1 },
-            timeout: 20000
-        })
-        const d = r.data
-        if (d.code !== 0 || !d.data) return { success: false, error: 'Could not fetch TikTok video.' }
-        const item = d.data
-        const videoUrl = item.hdplay || item.play
-        if (!videoUrl) return { success: false, error: 'No video URL in response.' }
-        return {
-            success: true,
-            platform: 'TikTok',
-            title: item.title || '',
-            author: item.author?.nickname || '',
-            duration: item.duration || 0,
-            videoUrl,
-            audioUrl: item.music || '',
-            thumbnail: item.cover || ''
-        }
+        const data = await xcasper.tiktok(url)
+        const result = data?.data || data
+        const videoUrl = result?.video || result?.video_url || result?.download_url || result?.url || result?.play
+        const audioUrl = result?.audio || result?.music || result?.music_info?.play
+        if (!videoUrl && !audioUrl) return { success: false, error: 'Xcasper returned no TikTok media URL.' }
+        return { success: true, platform: 'TikTok', videoUrl, audioUrl, title: result?.title || result?.desc || '', author: result?.author?.name || result?.author || '', thumbnail: result?.thumbnail || result?.cover || '' }
     } catch (e) {
-        return { success: false, error: e.message }
+        return { success: false, error: `Xcasper TikTok download failed: ${e.message}` }
     }
 }
 
-const downloadInstagram = async (url) => {
-    const endpoints = [
-        { base: 'https://apiskeith.top', path: '/download/igdl', param: 'url' },
-        { base: 'https://apiskeith.top', path: '/download/ig2', param: 'url' },
-    ]
-    for (const ep of endpoints) {
-        try {
-            const r = await axios.get(`${ep.base}${ep.path}`, {
-                params: { [ep.param]: url },
-                timeout: 15000
-            })
-            const d = r.data
-            if (!d?.status && !d?.success) continue
-            const videoUrl = toUrl(d?.result) || toUrl(d?.data)
-            if (!videoUrl) continue
-            return { success: true, platform: 'Instagram', videoUrl, title: d?.result?.title || 'Instagram Video' }
-        } catch { continue }
-    }
-    return { success: false, error: 'Instagram download unavailable. Try saving the video directly from Instagram.' }
-}
-
-const downloadTwitter = async (url) => {
+const downloadInstagram = async url => {
     try {
-        const r = await axios.get('https://apiskeith.top/download/twitter', {
-            params: { url },
-            timeout: 15000
-        })
-        const d = r.data
-        if (!d?.status && !d?.success) return { success: false, error: 'Twitter download failed.' }
-        const videoUrl = toUrl(d?.result?.video) || toUrl(d?.result) || toUrl(d?.data)
-        if (!videoUrl || videoUrl.includes('undefined')) return { success: false, error: 'No video found in that tweet.' }
-        return { success: true, platform: 'Twitter/X', videoUrl, title: d?.result?.desc || 'Twitter Video' }
+        const data = await xcasper.instagram(url)
+        const result = data?.data || data
+        const item = Array.isArray(result) ? result[0] : result
+        const mediaUrl = item?.url || item?.download_url || item?.video || item?.image
+        if (!mediaUrl) return { success: false, error: 'Xcasper returned no Instagram media URL.' }
+        return { success: true, platform: 'Instagram', videoUrl: mediaUrl, url: mediaUrl, title: item?.title || '', thumbnail: item?.thumbnail || item?.cover || '' }
     } catch (e) {
-        return { success: false, error: e.message }
+        return { success: false, error: `Xcasper Instagram download failed: ${e.message}` }
     }
 }
 
-const downloadFacebook = async (url) => {
-    try {
-        const r = await axios.get('https://apiskeith.top/download/fbdl', {
-            params: { url },
-            timeout: 15000
-        })
-        const d = r.data
-        if (!d?.status && !d?.success) return { success: false, error: 'Facebook download failed.' }
-        const videoUrl = toUrl(d?.result?.hd) || toUrl(d?.result?.sd) || toUrl(d?.result)
-        if (!videoUrl) return { success: false, error: 'No video found.' }
-        return { success: true, platform: 'Facebook', videoUrl, title: d?.result?.title || 'Facebook Video' }
-    } catch (e) {
-        return { success: false, error: e.message }
-    }
-}
+const downloadTwitter = async () => unsupported('Twitter/X')
+const downloadFacebook = async () => unsupported('Facebook')
 
-const download = async (url) => {
+const download = async url => {
     const platform = detectPlatform(url)
     if (platform === 'tiktok') return downloadTikTok(url)
     if (platform === 'instagram') return downloadInstagram(url)
     if (platform === 'twitter') return downloadTwitter(url)
     if (platform === 'facebook') return downloadFacebook(url)
-    return { success: false, error: `Unsupported platform. Supported: TikTok, Instagram, Twitter/X, Facebook` }
+    return { success: false, error: 'Unsupported platform. Verified downloads currently support TikTok and Instagram.' }
 }
 
 module.exports = { download, downloadTikTok, downloadInstagram, downloadTwitter, detectPlatform }

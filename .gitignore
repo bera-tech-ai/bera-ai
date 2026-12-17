@@ -1,6 +1,16 @@
 node_modules/
 session/
 Database/db.json
+Database/agent_os.json
+Database/project_lifecycle.json
+Database/.tenant-id
+backups/
 .env
 *.log
 .phone
+workspace/
+
+# Piper voice binary + models (~150 MB) — installed on the host, not committed
+Library/assets/piper/piper/
+Library/assets/piper/voices/
+fork-deps/

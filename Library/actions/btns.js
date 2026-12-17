@@ -1,9 +1,13 @@
 // Library/actions/btns.js — Button sender for Bera AI (@whiskeysockets/baileys)
 //
-// gifted-btns internally requires('@whiskeysockets/baileys') for its helpers.
-// We redirect that to gifted-baileys (same ecosystem, same author as gifted-btns).
-// @whiskeysockets/baileys is kept exclusively for the WhatsApp connection (Connection/start.js).
-// gifted-baileys provides the button message-building internals gifted-btns needs.
+// gifted-btns provides sendButtons / sendInteractiveMessage, including the
+// `aimode` biz_bot node needed for interactive rendering in private chats.
+// It declares no dependencies of its own and requires
+// '@whiskeysockets/baileys' at runtime; it does NOT use gifted-baileys.
+// gifted-baileys is not required anywhere in this repo and was removed as a
+// dependency (see package.json). Keep gifted-btns: there is no equivalent
+// sendButtons helper in Baileys itself, and reimplementing the interactive
+// message construction would need live WhatsApp verification.
 //
 // Calling conventions — both are accepted:
 //   Modern (3-arg):  sendBtn(conn, jid, { text, buttons, title, footer })
@@ -58,7 +62,8 @@ const sendBtn = async (conn, jid, opts_or_m, textArg, buttonsArg, extraArg) => {
     const buttons = _normalizeButtons(opts.buttons)
     if (!_sendButtons) return sendBtnFallback(conn, jid, { ...opts, buttons })
     try {
-        await _sendButtons(conn, jid, { ...opts, buttons })
+        // aimode: true injects biz_bot:'1' node required for interactive rendering in private chats
+        await _sendButtons(conn, jid, { ...opts, buttons, aimode: true })
     } catch (e) {
         await sendBtnFallback(conn, jid, { ...opts, buttons })
     }
@@ -129,21 +134,7 @@ const sendUrlBtn = async (conn, jid, opts = {}) => {
     }
 }
 
-// ── Plain-text fallbacks (when gifted-btns is unavailable) ────────────────────
-const sendBtnFallback = async (conn, jid, opts) => {
-    const lines = []
-    if (opts.title)  lines.push('*' + opts.title + '*')
-    if (opts.text)   lines.push(opts.text)
-    const btnLines = (opts.buttons || []).map((b, i) => {
-        const lbl = b.text || b.label ||
-            (b.buttonParamsJson ? (() => { try { return JSON.parse(b.buttonParamsJson).display_text } catch { return 'Option '+(i+1) } })() : 'Option '+(i+1))
-        return '  [' + (i+1) + '] ' + lbl
-    }).join('\n')
-    if (btnLines) lines.push('\n' + btnLines)
-    if (opts.footer) lines.push('\n_' + opts.footer + '_')
-    await conn.sendMessage(jid, { text: lines.join('\n') })
-}
-
+// ── Native buttons via Baileys directly ───────────────────────────────────────
 const sendListFallback = async (conn, jid, opts) => {
     const rows  = (opts.sections || []).flatMap(s => s.rows || [])
     const lines = []
